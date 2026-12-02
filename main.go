@@ -1996,6 +1996,13 @@ func renderApp(stageDir, appDir, outputBase, stageProject string, cliOverrides m
 	if !hasSOPS && hasEncryptedManifest(manifests) {
 		hasSOPS = true
 	}
+	// Chart-layer secrets (charts/<chart>/secrets*) force the SOPS pipeline:
+	// full-render re-encrypts rendered Secret manifests (otherwise chart
+	// secret values leak into rendered/ as plaintext) and the Application
+	// gets the sops plugin so ArgoCD decrypts at sync.
+	if !hasSOPS && chartName != "" && len(chartSecretFiles(filepath.Join(chartsDir, chartName))) > 0 {
+		hasSOPS = true
+	}
 
 	var encryptKindsList []string
 	if hasSOPS {
@@ -2580,6 +2587,11 @@ func renderStage(stageDir, appFilter string, fullRender bool, cliOverrides map[s
 				hasSOPS = true
 			}
 			if !hasSOPS && hasEncryptedManifest(manifests) {
+				hasSOPS = true
+			}
+			// Chart-layer secrets (charts/<chart>/secrets*) require CMP
+			// decryption — the app must become a sops-plugin Application.
+			if !hasSOPS && chartName != "" && len(chartSecretFiles(filepath.Join(chartsDir, chartName))) > 0 {
 				hasSOPS = true
 			}
 			namespace, _ := appMetaFile["namespace"].(string)
