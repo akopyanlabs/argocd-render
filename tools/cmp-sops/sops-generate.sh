@@ -302,7 +302,9 @@ $1"
     else
         log "values sources: (none)"
     fi
-    log "helm secrets template $INSTANCE $CHART_DIR${VALUE_FLAGS:+ (with values)}"
+    # Full final command in the log — makes the exact values merge order
+    # (-f files, left to right) visible without reading the sources line.
+    log "helm secrets template $INSTANCE $CHART_DIR$VALUE_FLAGS -n $NAMESPACE --include-crds"
     # shellcheck disable=SC2086 # intentional: split VALUE_FLAGS into -f args
     helm secrets template "$INSTANCE" "$CHART_DIR" \
         $VALUE_FLAGS \

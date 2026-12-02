@@ -9,10 +9,11 @@ RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /helm-repo-sync .
 FROM ubuntu:25.10 AS download
 WORKDIR /custom-tools/
 COPY  sops-generate.sh .
+COPY  sops-discover.sh .
 COPY  --from=build-helm-repo-sync /helm-repo-sync /custom-tools/helm-repo-sync
 RUN   apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git && rm -rf /var/lib/apt/lists/*
 RUN   curl -fSL --retry 5 --retry-delay 3 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 linux-amd64/helm
-RUN   chmod +x  /usr/local/bin/helm /custom-tools/sops-generate.sh /custom-tools/helm-repo-sync
+RUN   chmod +x  /usr/local/bin/helm /custom-tools/sops-generate.sh /custom-tools/sops-discover.sh /custom-tools/helm-repo-sync
 
 # helm-secrets plugin: install into a fixed, uid-999-readable location.
 # Cache/config live in /tmp (mounted in the sidecar, writable under uid 999).
