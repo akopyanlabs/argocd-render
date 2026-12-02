@@ -162,10 +162,36 @@ $1"
         fi
     }
 
+    # Chart layer: values-* extras and secrets* living INSIDE the chart dir.
+    # Files below the app layer — app values override them. helm-secrets
+    # decrypts secrets* on the fly (naming convention).
+    add_chart_layer() {
+        CHART_EXTRAS=$(find "$CHART_DIR" -maxdepth 1 -type f \
+                    \( -name 'values-*.yaml' -o -name 'values-*.yml' \) | sort || true)
+        OLDIFS=$IFS
+        IFS='
+'
+        for ex in $CHART_EXTRAS; do
+            add_src "$ex"
+        done
+        CHART_SECRETS=$(find "$CHART_DIR" -maxdepth 1 -type f \
+                    \( -name 'secrets*.yaml' -o -name 'secrets*.yml' \) | sort || true)
+        for sec in $CHART_SECRETS; do
+            add_src "$sec"
+        done
+        IFS=$OLDIFS
+    }
+
     if [ -n "$ARGOCD_ENV_VALUES_ENV" ]; then
         log "multi-env mode: VALUES_ENV=$ARGOCD_ENV_VALUES_ENV"
-        # base values
-        add_src "values.yaml" || add_src "values.yml"
+        # base values (yaml preferred, yml fallback)
+        if [ -f "values.yaml" ]; then
+            add_src "values.yaml"
+        elif [ -f "values.yml" ]; then
+            add_src "values.yml"
+        fi
+        # chart layer (values-* / secrets* inside the chart dir)
+        add_chart_layer
         # env values
         add_src "values-${ARGOCD_ENV_VALUES_ENV}.yaml" || true
         add_src "values-${ARGOCD_ENV_VALUES_ENV}.yml"  || true
@@ -176,10 +202,15 @@ $1"
             log "WARNING: VALUES_ENV=$ARGOCD_ENV_VALUES_ENV but no values/secrets found for it"
         fi
     else
-        # single-env: base values + values-* overrides (filename order) + secrets*.
-        # The values-* glob mirrors argocd-render's full-render merge order:
-        # values.yaml → values-*.yaml (a→z) → secrets*.
-        add_src "values.yaml" || add_src "values.yml"
+        # single-env: base values + chart layer + values-* overrides + secrets*.
+        # The values-* globs mirror argocd-render's full-render merge order:
+        # values.yaml → chart values-* → chart secrets* → app values-*.yaml (a→z) → secrets*.
+        if [ -f "values.yaml" ]; then
+            add_src "values.yaml"
+        elif [ -f "values.yml" ]; then
+            add_src "values.yml"
+        fi
+        add_chart_layer
         [ -n "$SOURCES" ] || log "WARNING: no values.yaml/values.yml found; rendering with secrets only (if any)"
 
         EXTRAS=$(find . -maxdepth 1 -type f \

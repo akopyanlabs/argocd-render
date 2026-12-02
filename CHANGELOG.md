@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.9.6
+
+### Fixed
+- CMP (`sops-generate.sh`): **values.yml не подхватывался никогда** — fallback `add_src "values.yaml" || add_src "values.yml"` был мёртвым кодом (`add_src` возвращает 0 даже для отсутствующего файла, поэтому правая часть `||` не выполнялась). Каталог приложения только с `values.yml` рендерился без базовых values. Заменено на явные `if -f values.yaml / elif -f values.yml` (в обеих ветках: single-env и multi-env)
+
+### Added
+- **Chart-слой values/secrets**: `charts/<chart>/values-*.yaml|yml` (доп. дефолты чарта) и `charts/<chart>/secrets*.yaml|yml` (SOPS-секреты чарта) применяются автоматически ко всем приложениям чарта во всех режимах. Приоритет: `chart values.yaml` → `chart values-*` → `chart secrets*` → app `values.yaml` → app `values-*` → `secrets.yaml` → `--set`. Full-render: chart-файлы идут в `-f` до merged-values (secrets дешифруются локально); default: chart extras дописываются в `helm.valueFiles` (native helm-source chart-secrets не поддерживает); CMP (`sops-generate.sh`): `-f $CHART_DIR/values-*` + `-f $CHART_DIR/secrets*`. Требуется sidecar ≥ v0.9.7
+- **`clusterName` в main.yaml**: деплой по имени кластера, зарегистрированного в ArgoCD (`argocd cluster list`). При заданном `clusterName` все destination переключаются на `{name: <clusterName>, namespace}` без `server` (ArgoCD запрещает оба поля): Applications приложений, инфра-Application, repo-bootstrap и AppProject destinations. Приоритет: `clusterName` > `server` (server при этом игнорируется для дестинаций); без `clusterName` — server-based как раньше. Name-based AppProject destinations требуют ArgoCD ≥ 2.4
+- **`extraDestinations` в main.yaml**: дополнительные destination AppProject без генерации namespace-Application — деплой в неймспейсы, которые stage не владеет (например, kube-system). Дописываются после автосгенерированных (dedupe); entry без `server`/`name` наследует режим stage (`clusterName` → name-based); entry без `namespace` — ошибка рендера
+
 ## v0.9.5
 
 ### Fixed

@@ -675,15 +675,71 @@ func renderProject(stageDir, stageName string, stageMeta map[string]interface{})
 	}
 
 	// Build destinations and sourceNamespaces from namespace files
+	clusterName, _ := stageMeta["clusterName"].(string)
 	nsNames := discoverNamespaceNames(stageDir)
 	var destinations []interface{}
 	var sourceNS []interface{}
+	seenDest := make(map[string]bool)
+	destKey := func(d map[string]interface{}) string {
+		if n, ok := d["name"].(string); ok && n != "" {
+			return "name:" + n
+		}
+		if s, ok := d["server"].(string); ok && s != "" {
+			return "server:" + s
+		}
+		return ""
+	}
 	for _, n := range nsNames {
-		destinations = append(destinations, map[string]interface{}{
-			"namespace": n,
-			"server":    server,
-		})
+		dst := map[string]interface{}{"namespace": n}
+		if clusterName != "" {
+			// name-based: clusterName wins over server for all destinations
+			dst["name"] = clusterName
+		} else {
+			dst["server"] = server
+		}
+		destinations = append(destinations, dst)
+		seenDest[n+"|"+destKey(dst)] = true
 		sourceNS = append(sourceNS, n)
+	}
+
+	// extraDestinations (main.yaml) extends the AppProject allowlist without
+	// generating namespace Applications — deploy into namespaces the stage
+	// does not own (e.g. kube-system). An entry inherits the stage destination
+	// mode (clusterName → name, else server) unless server/name is explicit.
+	if rawExtra, exists := stageMeta["extraDestinations"]; exists {
+		extraList, ok := rawExtra.([]interface{})
+		if !ok {
+			fmt.Fprintln(os.Stderr, "  "+redErr("ERROR")+" extraDestinations: must be a list of {namespace: ...}")
+			return false
+		}
+		for _, raw := range extraList {
+			entry, ok := raw.(map[string]interface{})
+			if !ok {
+				fmt.Fprintln(os.Stderr, "  "+redErr("ERROR")+" extraDestinations: entry must be a map with \"namespace\"")
+				return false
+			}
+			ns, _ := entry["namespace"].(string)
+			if ns == "" {
+				fmt.Fprintln(os.Stderr, "  "+redErr("ERROR")+" extraDestinations: entry without \"namespace\"")
+				return false
+			}
+			dst := map[string]interface{}{"namespace": ns}
+			if s, ok := entry["server"].(string); ok && s != "" {
+				dst["server"] = s
+			} else if n, ok := entry["name"].(string); ok && n != "" {
+				dst["name"] = n
+			} else if clusterName != "" {
+				dst["name"] = clusterName
+			} else {
+				dst["server"] = server
+			}
+			key := ns + "|" + destKey(dst)
+			if seenDest[key] {
+				continue
+			}
+			seenDest[key] = true
+			destinations = append(destinations, dst)
+		}
 	}
 
 	repoURL, _ := stageMeta["repoUrl"].(string)
@@ -811,6 +867,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 			"server":    server,
 			"namespace": nsName,
 		})
+		applyClusterDestination(app, stageMeta)
 		if app != nil {
 			applyAppSettings(app, nsConfig, &pruneFalse)
 			argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
@@ -871,6 +928,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"server":    server,
 					"namespace": "default",
 				})
+				applyClusterDestination(app, stageMeta)
 				if app != nil {
 					applyAppSettings(app, rbacConfig, nil)
 					argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
@@ -911,6 +969,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"server":    server,
 					"namespace": "default",
 				})
+				applyClusterDestination(app, stageMeta)
 				if app != nil {
 					applyAppSettings(app, npConfig, nil)
 					argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
@@ -950,6 +1009,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"server":    server,
 					"namespace": "default",
 				})
+				applyClusterDestination(app, stageMeta)
 				if app != nil {
 					// Kyverno policies are mutated by admission webhooks —
 					// without server-side diff ArgoCD sees perpetual drift.
@@ -1018,6 +1078,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 						"server":    server,
 						"namespace": ns,
 					})
+					applyClusterDestination(app, stageMeta)
 					if app != nil {
 						applyAppSettings(app, smConfig, nil)
 						argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
@@ -1083,6 +1144,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"server":    server,
 					"namespace": smNS,
 				})
+				applyClusterDestination(app, stageMeta)
 				if app != nil && hasSOPS {
 					removeNestedKey(app, "spec", "source", "directory")
 					setNestedKey(app, map[string]interface{}{"name": "sops"}, "spec", "source", "plugin")
@@ -1169,7 +1231,9 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"server":       server,
 			"namespace":    nsName,
 		})
+		applyClusterDestination(app, stageMeta)
 		if app != nil {
+			prependChartValuesFiles(app, chartDirAbs)
 			applyAppSettings(app, nsConfig, &pruneFalse)
 			writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 		}
@@ -1206,6 +1270,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"server":       server,
 			"namespace":    "default",
 		})
+		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
 			spec, _ := app["spec"].(map[string]interface{})
 			if spec != nil {
@@ -1244,6 +1309,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 					}
 				}
 			}
+			prependChartValuesFiles(app, chartDirAbs)
 			applyAppSettings(app, rbacConfig, nil)
 			writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 		}
@@ -1280,6 +1346,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"server":       server,
 			"namespace":    "default",
 		})
+		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
 			spec, _ := app["spec"].(map[string]interface{})
 			if spec != nil {
@@ -1293,6 +1360,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			}
 		}
 		if app != nil {
+			prependChartValuesFiles(app, chartDirAbs)
 			applyAppSettings(app, npConfig, nil)
 			writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 		}
@@ -1329,6 +1397,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"server":       server,
 			"namespace":    "default",
 		})
+		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
 			spec, _ := app["spec"].(map[string]interface{})
 			if spec != nil {
@@ -1345,6 +1414,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			// Kyverno policies are mutated by admission webhooks —
 			// without server-side diff ArgoCD sees perpetual drift.
 			setAppAnnotation(app, "argocd.argoproj.io/compare-options", "ServerSideDiff=true,IncludeMutationWebhook=true")
+			prependChartValuesFiles(app, chartDirAbs)
 			applyAppSettings(app, kyConfig, nil)
 			writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 		}
@@ -1401,7 +1471,9 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 						"server":       server,
 						"namespace":    ns,
 					})
+					applyClusterDestination(app, stageMeta)
 					if app != nil {
+						prependChartValuesFiles(app, smChartDirAbs)
 						applyAppSettings(app, smConfig, nil)
 						writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 					}
@@ -1445,24 +1517,19 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 
 // --- Values ---
 
-func readChartDefaults(chartDir string) map[string]interface{} {
-	values := make(map[string]interface{})
-	for _, ext := range []string{".yaml", ".yml"} {
-		fp := filepath.Join(chartDir, "values"+ext)
-		if _, err := os.Stat(fp); os.IsNotExist(err) {
-			continue
-		}
-		values = deepMerge(values, loadYAML(fp))
-	}
-	return values
-}
-
 func mergeValues(chartDir, envValuesFile string) map[string]interface{} {
-	values := readChartDefaults(chartDir)
+	// Chart defaults (values.yaml) are intentionally NOT merged here: helm
+	// loads them natively from chartDir, keeping them the lowest layer. The
+	// merged map must contain only app-layer values — otherwise it (as the
+	// last -f file) would override the chart layer (values-* extras, secrets).
+	var values map[string]interface{}
 	if envValuesFile != "" {
 		if _, err := os.Stat(envValuesFile); err == nil {
-			values = deepMerge(values, loadYAML(envValuesFile))
+			values = loadYAML(envValuesFile)
 		}
+	}
+	if values == nil {
+		values = make(map[string]interface{})
 	}
 	return values
 }
@@ -1613,6 +1680,54 @@ func cmdClean() {
 
 // --- Rendering ---
 
+// chartValuesExtras returns chart-layer multi-values files — values-*.yaml|yml
+// directly inside chartDir (NOT the base values.yaml, NOT secrets*), sorted.
+// These are chart-owned default layers, applied above values.yaml and below
+// app values.
+func chartValuesExtras(chartDir string) []string {
+	entries, err := os.ReadDir(chartDir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		ext := filepath.Ext(name)
+		if (ext != ".yaml" && ext != ".yml") || !strings.HasPrefix(name, "values-") || strings.HasPrefix(name, "secrets") {
+			continue
+		}
+		files = append(files, filepath.Join(chartDir, name))
+	}
+	sort.Strings(files)
+	return files
+}
+
+// chartSecretFiles returns chart-layer secrets*.yaml|yml files (sorted) —
+// potentially SOPS-encrypted secrets owned by the chart itself.
+func chartSecretFiles(chartDir string) []string {
+	entries, err := os.ReadDir(chartDir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		ext := filepath.Ext(name)
+		if (ext != ".yaml" && ext != ".yml") || !strings.HasPrefix(name, "secrets") || name == ".sops.yaml" || name == ".sops.yml" {
+			continue
+		}
+		files = append(files, filepath.Join(chartDir, name))
+	}
+	sort.Strings(files)
+	return files
+}
+
 func helmTemplateToDir(chartDir, releaseName, namespace string, valuesData map[string]interface{}, outputDir string) ([]string, error) {
 	tmp, err := os.CreateTemp("", "values-*.yaml")
 	if err != nil {
@@ -1624,7 +1739,40 @@ func helmTemplateToDir(chartDir, releaseName, namespace string, valuesData map[s
 	tmp.Write(valBytes)
 	tmp.Close()
 
-	args := []string{"template", releaseName, chartDir, "-f", tmpPath, "--namespace", namespace, "--include-crds"}
+	// Chart layer: values-* extras and secrets* inside the chart dir are
+	// applied BEFORE the merged values file — the app layer wins. SOPS-
+	// encrypted chart secrets are decrypted into temp files (plain helm
+	// cannot read ciphertext).
+	var layerFiles []string
+	layerFiles = append(layerFiles, chartValuesExtras(chartDir)...)
+	for _, f := range chartSecretFiles(chartDir) {
+		if !isSOPSEncrypted(f) {
+			layerFiles = append(layerFiles, f)
+			continue
+		}
+		ciphertext, err := os.ReadFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("read chart secret %s: %w", f, err)
+		}
+		plain, err := decryptContent(string(ciphertext))
+		if err != nil {
+			return nil, fmt.Errorf("decrypt chart secret %s: %w", f, err)
+		}
+		t, err := os.CreateTemp("", "chart-secret-*.yaml")
+		if err != nil {
+			return nil, err
+		}
+		t.WriteString(plain)
+		t.Close()
+		defer os.Remove(t.Name())
+		layerFiles = append(layerFiles, t.Name())
+	}
+
+	args := []string{"template", releaseName, chartDir}
+	for _, f := range layerFiles {
+		args = append(args, "-f", f)
+	}
+	args = append(args, "-f", tmpPath, "--namespace", namespace, "--include-crds")
 	if debugMode {
 		args = append(args, "--debug")
 	}
@@ -1952,6 +2100,7 @@ func generateAppApplication(appMeta map[string]interface{}, stageMeta map[string
 		"server":    server,
 		"namespace": namespace,
 	})
+	applyClusterDestination(app, stageMeta)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" generate app application: %v\n", err)
 		return nil
@@ -2039,11 +2188,13 @@ func generateAppApplicationHelm(appMeta map[string]interface{}, stageMeta map[st
 		"server":       server,
 		"namespace":    namespace,
 	})
+	applyClusterDestination(app, stageMeta)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" generate helm application: %v\n", err)
 		return nil
 	}
 	appendAppValuesFiles(app, stage, instanceName)
+	prependChartValuesFiles(app, chartDirAbs)
 
 	if ignoreDiffs, ok := appMeta["ignoreDifferences"]; ok && ignoreDiffs != nil {
 		spec, _ := app["spec"].(map[string]interface{})
@@ -2096,11 +2247,13 @@ func generateMixedApplication(appMeta map[string]interface{}, stageMeta map[stri
 		"server":         server,
 		"namespace":      namespace,
 	})
+	applyClusterDestination(app, stageMeta)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" generate mixed application: %v\n", err)
 		return nil
 	}
 	appendAppValuesFiles(app, stage, instanceName)
+	prependChartValuesFiles(app, chartDirAbs)
 
 	if ignoreDiffs, ok := appMeta["ignoreDifferences"]; ok && ignoreDiffs != nil {
 		spec, _ := app["spec"].(map[string]interface{})
@@ -2140,6 +2293,7 @@ func generateSOPSApplication(appMeta map[string]interface{}, stageMeta map[strin
 		"server":    server,
 		"namespace": namespace,
 	})
+	applyClusterDestination(app, stageMeta)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" generate sops application: %v\n", err)
 		return nil
@@ -2204,6 +2358,7 @@ func generateRepoApplication(stageName string, stageMeta map[string]interface{},
 		"namespace":          projectNS,
 		"metadata_namespace": projectNS,
 	})
+	applyClusterDestination(app, stageMeta)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" generate repo application: %v\n", err)
 		return nil
@@ -2535,6 +2690,43 @@ func keepUnselectedApps(activeApps map[string]bool, stageDir, appFilter string) 
 	}
 }
 
+// prependChartValuesFiles inserts the chart's values-*.yaml|yml extras into
+// helm.valueFiles right after the chart's base values.yaml — the chart layer
+// sits above chart defaults and below app values. Paths are basenames, as
+// ArgoCD resolves helm valueFiles relative to the chart path. Applies to the
+// single source or the first source of a multi-source Application.
+func prependChartValuesFiles(app map[string]interface{}, chartDir string) {
+	extras := chartValuesExtras(chartDir)
+	if len(extras) == 0 {
+		return
+	}
+	spec, _ := app["spec"].(map[string]interface{})
+	if spec == nil {
+		return
+	}
+	var helm map[string]interface{}
+	if sources, ok := spec["sources"].([]interface{}); ok && len(sources) > 0 {
+		src, _ := sources[0].(map[string]interface{})
+		helm, _ = src["helm"].(map[string]interface{})
+	} else if source, ok := spec["source"].(map[string]interface{}); ok {
+		helm, _ = source["helm"].(map[string]interface{})
+	}
+	if helm == nil {
+		return
+	}
+	vf, _ := helm["valueFiles"].([]interface{})
+	if len(vf) == 0 {
+		return
+	}
+	newVf := make([]interface{}, 0, len(vf)+len(extras))
+	newVf = append(newVf, vf[0])
+	for _, f := range extras {
+		newVf = append(newVf, filepath.Base(f))
+	}
+	newVf = append(newVf, vf[1:]...)
+	helm["valueFiles"] = newVf
+}
+
 func cleanupStaleApps(argocdAppsDir, stageName string, activeApps, activeRepos map[string]bool) {
 	entries, err := os.ReadDir(argocdAppsDir)
 	if err != nil {
@@ -2838,6 +3030,28 @@ func setNestedValue(m map[string]interface{}, keys []string, value interface{}) 
 		m = next
 	}
 	m[keys[len(keys)-1]] = value
+}
+
+// applyClusterDestination switches an Application's destination to the
+// ArgoCD-registered cluster name (main.yaml clusterName). ArgoCD forbids
+// server and name together, so server is dropped from the destination.
+// clusterName wins over server for ALL destinations (Applications and
+// AppProject); an empty clusterName is a no-op (server-based as before).
+func applyClusterDestination(app map[string]interface{}, stageMeta map[string]interface{}) {
+	name, _ := stageMeta["clusterName"].(string)
+	if name == "" || app == nil {
+		return
+	}
+	spec, _ := app["spec"].(map[string]interface{})
+	if spec == nil {
+		return
+	}
+	dest, _ := spec["destination"].(map[string]interface{})
+	if dest == nil {
+		return
+	}
+	dest["name"] = name
+	delete(dest, "server")
 }
 
 // --- Helpers ---
