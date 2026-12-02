@@ -372,9 +372,18 @@ orphanedResources:                                # мониторинг orphane
   ignore:
     - kind: Secret
       name: "*.example.com"
+clusterName: home-190                             # деплой по имени кластера (опционально)
+extraDestinations:                                # расширение allowlist проекта (опционально)
+  - namespace: kube-system                        # без server/name наследует режим stage
+  - namespace: monitoring
+    server: https://other-cluster.example.com     # или явный URL
 ```
 
 `projectNamespace` — признак gitops-репозитория. Если задан, bootstrap-приложение создаётся в этом namespace, а рендер требует наличия `projects/root-project.yaml`. Если не задан (репозиторий приложения) — конфиг argocd не требуется.
+
+`extraDestinations` — дополнительные destination AppProject **без** генерации namespace-Application: деплой в неймспейсы, которые stage не владеет (kube-system, чужие ns). Дописываются после автосгенерированных destinations (dedupe); entry без `server`/`name` наследует режим stage (`clusterName` → name-based, иначе `server`); entry без `namespace` — ошибка рендера.
+
+`clusterName` — имя кластера, как он зарегистрирован в ArgoCD (`argocd cluster list`). При заданном `clusterName` **все** destination переключаются на name-based: Application'ы (приложения, инфра, bootstrap) и AppProject destinations получают `{name: <clusterName>, namespace}` вместо `{server, namespace}` (ArgoCD запрещает оба поля сразу). Приоритет: `clusterName` задан → name-based везде, `server` игнорируется; `clusterName` не задан → server-based как раньше (дефолт `https://kubernetes.default.svc`). Name-based AppProject destinations требуют ArgoCD ≥ 2.4.
 
 `projectSourceRepos` — список helm-репозиториев (plain URL-строки), попадающих в AppProject `spec.sourceRepos`. Необходим для Applications на native `source.helm`, зависящих от helm-репозиториев: без записи в `sourceRepos` ArgoCD откажет в доступе к репо. К `repoUrl` stage добавляются все URLs из списка (с дедупликацией). Не путать с `sourceRepos` — последний задаёт git-репозитории (`{url, branch, path}`) для bootstrap-Applications и в AppProject не попадает.
 
@@ -413,6 +422,8 @@ projects/home-190/apps/argocd/
 └── values-3.yaml        # переопределяет поверх values-2
 ```
 Файлы `values-<имя>.yaml/.yml` мержатся поверх `values.yaml` **в алфавитном порядке имён**, затем `secrets.yaml` (SOPS), затем `--set`. Итоговый приоритет: `chart values.yaml` → `values.yaml` → `values-*.yaml` (a→z) → `secrets.yaml` → `--set`. Работает в обоих режимах (в default-режиме файлы дописываются в `source.helm.valueFiles`). `values-*` не шифруются — для секретов остаётся `secrets*` + `--encrypt`.
+
+**Chart-слой**: чарт может нести свои дефолты и секреты — `charts/<chart>/values-*.yaml` и `charts/<chart>/secrets*.yaml`. Они применяются ко всем приложениям этого чарта автоматически (слой между дефолтами чарта и app-values), во всех режимах. SOPS-шифрованные chart-secrets поддержаны в full-render и plugin-режиме; в native helm-source (default без секретов) chart-secrets недоступны (ванильный ArgoCD не дешифрует). Для plugin-режима требуется sidecar ≥ v0.9.7.
 
 В plugin-режиме (приложения с `secrets.yaml` → CMP sidecar) порядок тот же: CMP собирает `-f` цепочку `values.yaml → values-* (a→z) → secrets*` сам. Сортировка байтовая в обоих режимах (`values-10.yaml` раньше `values-2.yaml`) — при 10+ файлах нумеруйте `values-01`, `values-02`. В multi-env режиме (`VALUES_ENV`) файлы `values-*` env-скоупеды: берётся только `values-$ENV.yaml`.
 
