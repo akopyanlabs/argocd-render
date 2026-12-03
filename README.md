@@ -364,10 +364,16 @@ sourceRepos:                                      # внешние репози�
   - url: https://git.example.com/org/infra.git
     branch: main
     path: rendered/argocd/applications
+    namespace: argocd-apps                        # опционально: ns bootstrap'а этого репо
     # path = путь до Applications в ЧУЖОМ репо (дефолт rendered/argocd/applications).
-    # Каждая запись → Application "<stage>-<repo>-bootstrap" (syncWave 5, prune false,
-    # namespace = projectNamespace). Приложения чужих репо: app.yaml -> namespace,
-    # app values -> projects/<stage>/apps/<app>/values.yaml и т.д.
+    # namespace = где создавать bootstrap и его child-Applications на целевом
+    #   кластере (дефолт root-namespace); для чужих репо — выделенный ns (не
+    #   argocd-system), объявленный в namespaces/.
+    # Каждая запись → Application "<stage>-<repo>-bootstrap" (syncWave 5, prune false).
+    # Если несколько записей дают одно имя (один url, разные path/branch) — к имени
+    # добавляется digest записи (стабилен при перестановке списка); явный дубль name —
+    # ошибка рендера.
+    # Приложения чужих репо: app.yaml -> namespace, app values -> values.yaml и т.д.
 projectSourceRepos:                               # helm-репо URLs → AppProject sourceRepos (опционально)
   - https://helm.example.com/charts
   - https://charts.helm.sh/stable
@@ -383,7 +389,7 @@ extraDestinations:                                # расширение allowli
     server: https://other-cluster.example.com     # или явный URL
 ```
 
-`projectNamespace` — признак gitops-репозитория. Если задан, bootstrap-приложение создаётся в этом namespace, а рендер требует наличия `projects/root-project.yaml`. Если не задан (репозиторий приложения) — конфиг argocd не требуется.
+`projectNamespace` — destination.namespace repo-bootstrap-приложений: где на **целевом кластере** создаются child-Applications из внешнего репо. Дефолт — root-namespace; имя stage не используется (такой ns обычно не существует на целевом кластере). Сам CR bootstrap'а при этом живёт в **домашнем** кластере — `metadata.namespace` = root-namespace всегда (ArgoCD должен уметь создать CR у себя). Если `projectNamespace` задан, рендер требует наличия `projects/root-project.yaml`; если не задан и root-project.yaml нет — конфиг argocd не требуется.
 
 `extraDestinations` — дополнительные destination AppProject **без** генерации namespace-Application: деплой в неймспейсы, которые stage не владеет (kube-system, чужие ns). Дописываются после автосгенерированных destinations (dedupe); entry без `server`/`name` наследует режим stage (`clusterName` → name-based, иначе `server`); entry без `namespace` — ошибка рендера.
 
@@ -815,6 +821,10 @@ ingress:
 Папка `servicemesh/manifests/` — raw YAML одним пакетом, без чарта: Application `<stage>-servicemesh-manifests` (directory source на `projects/.../servicemesh/manifests`; full-render раскладывает по `<kind>/` в `rendered/...`). SOPS-шифрованные манифесты поддержаны (дешифровка/перешифровка в full-render, plugin `sops` в default), шифрование — `argocd-render --encrypt projects/<stage>/servicemesh/manifests/`. Независима от values-файлов и `chartName`; syncPolicy из `app.yaml` применяется и к ней.
 
 AppProject: поля AppProject (`sourceRepos`, `destinations`, `orphanedResources`, whitelist/blacklist и т.д.) через values чарта **не задаются** — AppProject генерирует `argocd-render` из `main.yaml` stage (см. [main.yaml](#main-yaml-stage)).
+
+## Infra-приложения: размещение
+
+Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) целятся в **root-namespace** (`argocd.root-namespace`, дефолт `argocd-system`), а не в `default`: их ресурсы — platform-level (RBAC-оператор CR'ы живут в argocd-system, ClusterRole'ы cluster-scoped), и `default` обычно не входит в AppProject destinations. Для stage'ов с инфрой AppProject destinations автоматически дополняется `{namespace: root-namespace}` (dedupe, clusterName-aware). servicemesh — исключение: его Application целятся в namespace из values (ресурсы namespaced). namespace-категория — по имени namespace'а, как и раньше.
 
 ## Makefile
 
