@@ -2353,7 +2353,7 @@ func generateRepoApplication(stageName string, stageMeta map[string]interface{},
 	}
 
 	app, err := renderTemplate("repo-application.yaml", map[string]string{
-		"name":               repoName + "-bootstrap",
+		"name":               stageName + "-" + repoName + "-bootstrap",
 		"sync_wave":          "5",
 		"stage":              stageName,
 		"repo_name":          repoName,

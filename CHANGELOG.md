@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.7
+
+### Changed
+- **Breaking**: repo-bootstrap Application получил имя с префиксом stage: `<stage>-<repo>-bootstrap` (раньше CR внутри файла назывался `<repo>-bootstrap`, хотя файл был `<stage>-<repo>-bootstrap.yaml`). Имя CR теперь всегда совпадает со stem'ом файла и устраняет коллизию: два stage'а, ссылающиеся на один внешний репо, больше не перезаписывают CR друг друга. Миграция: после первого рендера разово удалить из кластера legacy-CR `<repo>-bootstrap` (app-of-apps с prune=false их не подчистит)
+
 ## v0.9.6
 
 ### Fixed
