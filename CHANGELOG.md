@@ -6,7 +6,8 @@
 - **`namespace:` per-entry override в `sourceRepos`**: каждая запись может указать namespace, где живёт её bootstrap-Application и создаются child-Applications на целевом кластере (для чужих репо — выделенный ns вместо argocd-system, не входящий в контрол-плейн). Дефолт — root-namespace. Указанный ns должен существовать на целевом кластере, быть в AppProject destinations (объявлен в `namespaces/`) и просматриваться ArgoCD целевого кластера (applications-in-any-namespace)
 
 ### Fixed
-- **bootstrap-ы перезаписывали друг друга**: записи `sourceRepos` с одним url (разные path/branch) давали одинаковое имя CR — вторая перезаписывала первую. Теперь записи с совпавшим базовым именем получают суффикс — digest записи (`url|branch|path|namespace`, 8 hex): имя детерминировано содержимым и стабильно при перестановке списка; одиночные записи не переименовываются; явный дубль `name:` — ошибка рендера
+- **bootstrap-ы перезаписывали друг друга**: записи `sourceRepos` с одним url (разные path/branch) давали одинаковое имя CR — вторая перезаписывала первую. Теперь имя bootstrap'а **всегда** содержит digest записи (`url|branch|path|namespace`, 8 hex) — независимо от количества записей: имя детерминировано содержимым, стабильно при перестановке списка, добавление записей никогда не переименовывает уже созданные. Точный дубль записи — ошибка рендера
+
 - **repo-bootstrap: namespace-и перепутаны**: `metadata.namespace` (где живёт CR) и `destination.namespace` (куда деплоятся child-Applications) получали одно значение — `projectNamespace` или имя stage (например, `home-s19`/`int-rvc`), которых нет то на одном, то на другом кластере. Теперь раздельно: `metadata.namespace` = root-namespace (**домашний** кластер, где ArgoCD создаёт CR), `destination.namespace` = `projectNamespace` (пер-entry `namespace:` в sourceRepos; дефолт root-namespace) — **целевой** кластер
 
 ### Changed

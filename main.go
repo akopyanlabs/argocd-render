@@ -2725,13 +2725,10 @@ func renderStage(stageDir, appFilter string, fullRender bool, cliOverrides map[s
 func renderRepos(stageName string, stageMeta map[string]interface{}, repoEntries []map[string]interface{}, argocdAppsDir, branch string) map[string]bool {
 	activeRepos := make(map[string]bool)
 
-	type repoEntryID struct {
-		conf   map[string]interface{}
-		base   string
-		digest string
-	}
-	entries := make([]repoEntryID, 0, len(repoEntries))
-	explicit := make(map[string]bool)
+	// The bootstrap name ALWAYS carries a digest of the entry's own data
+	// (url|branch|path|namespace) — one entry or many, the name is derived
+	// from content alone: stable under list reordering, and adding new
+	// entries never renames already-generated bootstraps.
 	for _, repoConf := range repoEntries {
 		repoName, _ := repoConf["name"].(string)
 		repoURL, _ := repoConf["url"].(string)
@@ -2741,44 +2738,17 @@ func renderRepos(stageName string, stageMeta map[string]interface{}, repoEntries
 			if ext != "" {
 				repoName = strings.TrimSuffix(repoName, ext)
 			}
-		} else {
-			if explicit[repoName] {
-				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" sourceRepos: duplicate explicit name %q — every entry needs a unique name\n", repoName)
-				os.Exit(1)
-			}
-			explicit[repoName] = true
 		}
 		eBranch, _ := repoConf["branch"].(string)
 		ePath, _ := repoConf["path"].(string)
 		eNS, _ := repoConf["namespace"].(string)
 		sum := sha256.Sum256([]byte(strings.Join([]string{repoURL, eBranch, ePath, eNS}, "|")))
-		entries = append(entries, repoEntryID{repoConf, repoName, hex.EncodeToString(sum[:4])})
-	}
+		repoName += "-" + hex.EncodeToString(sum[:4])
 
-	// Disambiguation by ENTRY CONTENT, not by list position: entries sharing a
-	// base name all get base-<digest of url|branch|path|namespace>. Reordering
-	// the list never changes names; a single entry keeps its clean name.
-	perBase := make(map[string]int)
-	for _, e := range entries {
-		perBase[e.base]++
-	}
-	finals := make([]string, len(entries))
-	used := make(map[string]bool)
-	for i, e := range entries {
-		final := e.base
-		if perBase[e.base] > 1 {
-			final = e.base + "-" + e.digest
-		}
-		if used[final] {
-			fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" sourceRepos: name collision on %q — set unique name per entry\n", final)
+		if activeRepos[repoName] {
+			fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" sourceRepos: duplicate entry for %s — entries must differ in url/branch/path/namespace\n", repoName)
 			os.Exit(1)
 		}
-		used[final] = true
-		finals[i] = final
-	}
-
-	for i, repoConf := range repoEntries {
-		repoName := finals[i]
 		activeRepos[repoName] = true
 		repoApp := generateRepoApplication(stageName, stageMeta, repoConf, branch, repoName)
 		if repoApp != nil {
