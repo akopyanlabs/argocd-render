@@ -364,6 +364,10 @@ sourceRepos:                                      # внешние репози�
   - url: https://git.example.com/org/infra.git
     branch: main
     path: rendered/argocd/applications
+    # path = путь до Applications в ЧУЖОМ репо (дефолт rendered/argocd/applications).
+    # Каждая запись → Application "<stage>-<repo>-bootstrap" (syncWave 5, prune false,
+    # namespace = projectNamespace). Приложения чужих репо: app.yaml -> namespace,
+    # app values -> projects/<stage>/apps/<app>/values.yaml и т.д.
 projectSourceRepos:                               # helm-репо URLs → AppProject sourceRepos (опционально)
   - https://helm.example.com/charts
   - https://charts.helm.sh/stable
