@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/md5"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"flag"
@@ -742,6 +743,34 @@ func renderProject(stageDir, stageName string, stageMeta map[string]interface{})
 		}
 	}
 
+	// Infra Applications (rbac/networkpolicy/kyvernopolicy) target the ArgoCD
+	// root namespace — allowlist it for stages that have them (their
+	// destination.namespace is infraNS, not a stage-owned namespace).
+	hasInfra := false
+	for _, cat := range []string{"rbac", "networkpolicy", "kyvernopolicy", "servicemesh"} {
+		if len(discoverInfraFiles(filepath.Join(stageDir, cat))) > 0 {
+			hasInfra = true
+			break
+		}
+	}
+	if hasInfra {
+		rootNS := getCfgString("argocd", "root-namespace")
+		if rootNS == "" {
+			rootNS = "argocd-system"
+		}
+		dst := map[string]interface{}{"namespace": rootNS}
+		if clusterName != "" {
+			dst["name"] = clusterName
+		} else {
+			dst["server"] = server
+		}
+		key := rootNS + "|" + destKey(dst)
+		if !seenDest[key] {
+			seenDest[key] = true
+			destinations = append(destinations, dst)
+		}
+	}
+
 	repoURL, _ := stageMeta["repoUrl"].(string)
 	// The project template renders only when sourceRepos is non-empty. Fall back
 	// to the hub repo URL so every stage gets a project even without repoUrl.
@@ -808,6 +837,14 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 	chartDir := filepath.Join(chartsDir, kubernetesResourcesChart)
 	if _, err := os.Stat(filepath.Join(chartDir, "Chart.yaml")); os.IsNotExist(err) {
 		return nil
+	}
+
+	// Infra Applications (rbac/networkpolicy/kyvernopolicy) are control-plane
+	// scoped: destination.namespace = the ArgoCD root namespace, never
+	// "default" (not in the AppProject allowlist, unsafe landing zone).
+	infraNS := getCfgString("argocd", "root-namespace")
+	if infraNS == "" {
+		infraNS = "argocd-system"
 	}
 
 	active := make(map[string]bool)
@@ -911,7 +948,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 			}
 			outDir := filepath.Join(outputBase, "rbac")
 			os.RemoveAll(outDir)
-			if _, err := helmTemplateToDir(chartDir, "rbac", "default", rbacValues, outDir); err != nil {
+			if _, err := helmTemplateToDir(chartDir, "rbac", infraNS, rbacValues, outDir); err != nil {
 				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" render rbac: %v\n", err)
 			} else {
 				appName := stageName + "-rbac"
@@ -926,7 +963,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"branch":    branch,
 					"path":      "rendered/" + stageName + "/rbac",
 					"server":    server,
-					"namespace": "default",
+					"namespace": infraNS,
 				})
 				applyClusterDestination(app, stageMeta)
 				if app != nil {
@@ -952,7 +989,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 		if len(npValues) > 0 {
 			outDir := filepath.Join(outputBase, "networkpolicy")
 			os.RemoveAll(outDir)
-			if _, err := helmTemplateToDir(chartDir, "networkpolicy", "default", npValues, outDir); err != nil {
+			if _, err := helmTemplateToDir(chartDir, "networkpolicy", infraNS, npValues, outDir); err != nil {
 				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" render networkpolicy: %v\n", err)
 			} else {
 				appName := stageName + "-networkpolicy"
@@ -967,7 +1004,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"branch":    branch,
 					"path":      "rendered/" + stageName + "/networkpolicy",
 					"server":    server,
-					"namespace": "default",
+					"namespace": infraNS,
 				})
 				applyClusterDestination(app, stageMeta)
 				if app != nil {
@@ -992,7 +1029,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 		if len(kyValues) > 0 {
 			outDir := filepath.Join(outputBase, "kyvernopolicy")
 			os.RemoveAll(outDir)
-			if _, err := helmTemplateToDir(chartDir, "kyvernopolicy", "default", kyValues, outDir); err != nil {
+			if _, err := helmTemplateToDir(chartDir, "kyvernopolicy", infraNS, kyValues, outDir); err != nil {
 				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" render kyvernopolicy: %v\n", err)
 			} else {
 				appName := stageName + "-kyvernopolicy"
@@ -1007,7 +1044,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					"branch":    branch,
 					"path":      "rendered/" + stageName + "/kyvernopolicy",
 					"server":    server,
-					"namespace": "default",
+					"namespace": infraNS,
 				})
 				applyClusterDestination(app, stageMeta)
 				if app != nil {
@@ -1179,6 +1216,11 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 		return nil
 	}
 
+	infraNS := getCfgString("argocd", "root-namespace")
+	if infraNS == "" {
+		infraNS = "argocd-system"
+	}
+
 	active := make(map[string]bool)
 	repoURL, _ := stageMeta["repoUrl"].(string)
 	branch, _ := stageMeta["branch"].(string)
@@ -1268,7 +1310,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"values_path":  relPaths[0],
 			"release_name": "rbac",
 			"server":       server,
-			"namespace":    "default",
+			"namespace":    infraNS,
 		})
 		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
@@ -1344,7 +1386,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"values_path":  relPaths[0],
 			"release_name": "networkpolicy",
 			"server":       server,
-			"namespace":    "default",
+			"namespace":    infraNS,
 		})
 		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
@@ -1395,7 +1437,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			"values_path":  relPaths[0],
 			"release_name": "kyvernopolicy",
 			"server":       server,
-			"namespace":    "default",
+			"namespace":    infraNS,
 		})
 		applyClusterDestination(app, stageMeta)
 		if app != nil && len(relPaths) > 1 {
@@ -2321,16 +2363,8 @@ func generateSOPSApplication(appMeta map[string]interface{}, stageMeta map[strin
 	return app
 }
 
-func generateRepoApplication(stageName string, stageMeta map[string]interface{}, repoConf map[string]interface{}, branch string) map[string]interface{} {
-	repoName, _ := repoConf["name"].(string)
+func generateRepoApplication(stageName string, stageMeta map[string]interface{}, repoConf map[string]interface{}, branch, repoName string) map[string]interface{} {
 	repoURL, _ := repoConf["url"].(string)
-	if repoName == "" {
-		repoName = filepath.Base(repoURL)
-		ext := filepath.Ext(repoName)
-		if ext != "" {
-			repoName = strings.TrimSuffix(repoName, ext)
-		}
-	}
 	repoBranch, _ := repoConf["branch"].(string)
 	if repoBranch == "" {
 		repoBranch = branch
@@ -2347,9 +2381,30 @@ func generateRepoApplication(stageName string, stageMeta map[string]interface{},
 	if stageProject == "" {
 		stageProject = stageName
 	}
+	// Two DIFFERENT namespaces:
+	//   - projectNS  — destination.namespace: where the bootstrap creates
+	//     child Applications ON THE TARGET CLUSTER (projectNamespace
+	//     override, else root-namespace).
+	//   - metaNS     — metadata.namespace: where the bootstrap CR itself
+	//     lives — ON THE HOME CLUSTER, where ArgoCD runs (it must be able to
+	//     create the CR there), so always the control-plane namespace.
 	projectNS, _ := stageMeta["projectNamespace"].(string)
 	if projectNS == "" {
-		projectNS = stageName
+		projectNS = getCfgString("argocd", "root-namespace")
+		if projectNS == "" {
+			projectNS = "argocd-system"
+		}
+	}
+	metaNS := getCfgString("argocd", "root-namespace")
+	if metaNS == "" {
+		metaNS = "argocd-system"
+	}
+	// Per-entry override (sourceRepos[].namespace): where THIS repo's bootstrap
+	// lives and creates child Applications on the target cluster — e.g. a
+	// dedicated apps namespace for foreign/dev repositories. Default: the
+	// stage projectNamespace (root-namespace fallback).
+	if entryNS, ok := repoConf["namespace"].(string); ok && entryNS != "" {
+		projectNS = entryNS
 	}
 
 	app, err := renderTemplate("repo-application.yaml", map[string]string{
@@ -2363,7 +2418,7 @@ func generateRepoApplication(stageName string, stageMeta map[string]interface{},
 		"path":               repoPath,
 		"server":             server,
 		"namespace":          projectNS,
-		"metadata_namespace": projectNS,
+		"metadata_namespace": metaNS,
 	})
 	applyClusterDestination(app, stageMeta)
 	if err != nil {
@@ -2669,6 +2724,14 @@ func renderStage(stageDir, appFilter string, fullRender bool, cliOverrides map[s
 
 func renderRepos(stageName string, stageMeta map[string]interface{}, repoEntries []map[string]interface{}, argocdAppsDir, branch string) map[string]bool {
 	activeRepos := make(map[string]bool)
+
+	type repoEntryID struct {
+		conf   map[string]interface{}
+		base   string
+		digest string
+	}
+	entries := make([]repoEntryID, 0, len(repoEntries))
+	explicit := make(map[string]bool)
 	for _, repoConf := range repoEntries {
 		repoName, _ := repoConf["name"].(string)
 		repoURL, _ := repoConf["url"].(string)
@@ -2678,9 +2741,46 @@ func renderRepos(stageName string, stageMeta map[string]interface{}, repoEntries
 			if ext != "" {
 				repoName = strings.TrimSuffix(repoName, ext)
 			}
+		} else {
+			if explicit[repoName] {
+				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" sourceRepos: duplicate explicit name %q — every entry needs a unique name\n", repoName)
+				os.Exit(1)
+			}
+			explicit[repoName] = true
 		}
+		eBranch, _ := repoConf["branch"].(string)
+		ePath, _ := repoConf["path"].(string)
+		eNS, _ := repoConf["namespace"].(string)
+		sum := sha256.Sum256([]byte(strings.Join([]string{repoURL, eBranch, ePath, eNS}, "|")))
+		entries = append(entries, repoEntryID{repoConf, repoName, hex.EncodeToString(sum[:4])})
+	}
+
+	// Disambiguation by ENTRY CONTENT, not by list position: entries sharing a
+	// base name all get base-<digest of url|branch|path|namespace>. Reordering
+	// the list never changes names; a single entry keeps its clean name.
+	perBase := make(map[string]int)
+	for _, e := range entries {
+		perBase[e.base]++
+	}
+	finals := make([]string, len(entries))
+	used := make(map[string]bool)
+	for i, e := range entries {
+		final := e.base
+		if perBase[e.base] > 1 {
+			final = e.base + "-" + e.digest
+		}
+		if used[final] {
+			fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" sourceRepos: name collision on %q — set unique name per entry\n", final)
+			os.Exit(1)
+		}
+		used[final] = true
+		finals[i] = final
+	}
+
+	for i, repoConf := range repoEntries {
+		repoName := finals[i]
 		activeRepos[repoName] = true
-		repoApp := generateRepoApplication(stageName, stageMeta, repoConf, branch)
+		repoApp := generateRepoApplication(stageName, stageMeta, repoConf, branch, repoName)
 		if repoApp != nil {
 			writeYAML(filepath.Join(argocdAppsDir, stageName+"-"+repoName+"-bootstrap.yaml"), repoApp)
 		}
