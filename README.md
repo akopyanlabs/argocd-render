@@ -824,7 +824,7 @@ AppProject: поля AppProject (`sourceRepos`, `destinations`, `orphanedResourc
 
 ## Infra-приложения: размещение
 
-Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) целятся в **root-namespace** (`argocd.root-namespace`, дефолт `argocd-system`), а не в `default`: их ресурсы — platform-level (RBAC-оператор CR'ы живут в argocd-system, ClusterRole'ы cluster-scoped), и `default` обычно не входит в AppProject destinations. Для stage'ов с инфрой AppProject destinations автоматически дополняется `{namespace: root-namespace}` (dedupe, clusterName-aware). servicemesh — исключение: его Application целятся в namespace из values (ресурсы namespaced). namespace-категория — по имени namespace'а, как и раньше.
+Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) принадлежат **платформенному слою**: `project` = `argocd.root-project` (fallback `default`), `destination.namespace` = `argocd.root-namespace` (fallback `argocd-system`). Их allowlist — это allowlist root-проекта (управляется платформенно), поэтому stage-AppProject **не** получает argocd-system в destinations. Ресурсы инфры разворачиваются по своим namespaces (values/template), destination.namespace — bookkeeping. servicemesh — по namespace из values (ресурсы namespaced). namespace-категория — по имени namespace'а, как и раньше.
 
 ## Makefile
 
