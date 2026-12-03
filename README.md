@@ -4,6 +4,7 @@ CLI-утилита для рендеринга Helm-чартов и генера
 
 ## Возможности
 
+- Трассируемость: все сгенерированные CR (Application, AppProject) несут лейбл `argocd-render-version` — версию тулзы, которой манифест сгенерирован (фильтр: `kubectl get applications -A -l argocd-render-version=v0.9.9`)
 - Два режима работы: генерация Application CR (default) и полный рендер в raw YAML (full-render)
 - Гибридные приложения: helm-чарт + raw-манифесты (`manifests/`) в одном приложении
 - Инфраструктура: namespaces, RBAC, ServiceAccounts, NetworkPolicy, Kyverno-политики (чарт kubernetes-resources)

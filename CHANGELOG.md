@@ -3,6 +3,11 @@
 ## v0.9.8
 
 ### Added
+- Лейбл **`argocd-render-version`** на всех сгенерированных CR (Application, AppProject) — версия тулзы, сгенерировавшей манифест (значение = git describe при сборке; dev-сборки — `dev`). Фильтр: `kubectl get applications -A -l argocd-render-version=v0.9.8`. Rendered-ресурсы чартов не метятся (лейблы принадлежат чарту; обновление тулзы не создаёт дифф по дереву рендера)
+
+## v0.9.8
+
+### Added
 - **`namespace:` per-entry override в `sourceRepos`**: каждая запись может указать namespace, где живёт её bootstrap-Application и создаются child-Applications на целевом кластере (для чужих репо — выделенный ns вместо argocd-system, не входящий в контрол-плейн). Дефолт — root-namespace. Указанный ns должен существовать на целевом кластере, быть в AppProject destinations (объявлен в `namespaces/`) и просматриваться ArgoCD целевого кластера (applications-in-any-namespace)
 
 ### Fixed
