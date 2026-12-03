@@ -370,9 +370,9 @@ sourceRepos:                                      # внешние репози�
     #   кластере (дефолт root-namespace); для чужих репо — выделенный ns (не
     #   argocd-system), объявленный в namespaces/.
     # Каждая запись → Application "<stage>-<repo>-bootstrap" (syncWave 5, prune false).
-    # Если несколько записей дают одно имя (один url, разные path/branch) — к имени
-    # добавляется digest записи (стабилен при перестановке списка); явный дубль name —
-    # ошибка рендера.
+    # Имя всегда содержит digest записи (url|branch|path|namespace) — один вход
+    # или несколько: детерминированно, стабильно при перестановке списка,
+    # добавление записей не переименовывает существующие. Точный дубль — ошибка.
     # Приложения чужих репо: app.yaml -> namespace, app values -> values.yaml и т.д.
 projectSourceRepos:                               # helm-репо URLs → AppProject sourceRepos (опционально)
   - https://helm.example.com/charts
