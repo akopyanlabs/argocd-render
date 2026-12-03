@@ -743,34 +743,6 @@ func renderProject(stageDir, stageName string, stageMeta map[string]interface{})
 		}
 	}
 
-	// Infra Applications (rbac/networkpolicy/kyvernopolicy) target the ArgoCD
-	// root namespace — allowlist it for stages that have them (their
-	// destination.namespace is infraNS, not a stage-owned namespace).
-	hasInfra := false
-	for _, cat := range []string{"rbac", "networkpolicy", "kyvernopolicy", "servicemesh"} {
-		if len(discoverInfraFiles(filepath.Join(stageDir, cat))) > 0 {
-			hasInfra = true
-			break
-		}
-	}
-	if hasInfra {
-		rootNS := getCfgString("argocd", "root-namespace")
-		if rootNS == "" {
-			rootNS = "argocd-system"
-		}
-		dst := map[string]interface{}{"namespace": rootNS}
-		if clusterName != "" {
-			dst["name"] = clusterName
-		} else {
-			dst["server"] = server
-		}
-		key := rootNS + "|" + destKey(dst)
-		if !seenDest[key] {
-			seenDest[key] = true
-			destinations = append(destinations, dst)
-		}
-	}
-
 	repoURL, _ := stageMeta["repoUrl"].(string)
 	// The project template renders only when sourceRepos is non-empty. Fall back
 	// to the hub repo URL so every stage gets a project even without repoUrl.
@@ -860,7 +832,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 	}
 	rootProject := getCfgString("argocd", "root-project")
 	if rootProject == "" {
-		rootProject = ""
+		rootProject = "default"
 	}
 	hubRepoURL := getCfgString("argocd", "root-repo-url")
 	if hubRepoURL == "" {
@@ -1230,7 +1202,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 	}
 	rootProject := getCfgString("argocd", "root-project")
 	if rootProject == "" {
-		rootProject = ""
+		rootProject = "default"
 	}
 	hubRepoURL := getCfgString("argocd", "root-repo-url")
 	if hubRepoURL == "" {
