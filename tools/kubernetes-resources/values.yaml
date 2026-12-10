@@ -191,6 +191,25 @@ argocdProjectRoles:
 #                 containers:
 #                   - image: "registry.example.com/*"
 
+# imagePullSecret:                     # pull-секреты docker-регистри в ns проекта.
+#                                       # argocd-render создаёт по Application на namespace
+#                                       # (imagePullSecret.namespaces: ALL или список) —
+#                                       # секрет рендерится БЕЗ metadata.namespace и
+#                                       # кладётся ArgoCD в destination namespace.
+#   secretName: regcred                # имя Secret (default: regcred)
+#   linkToDefaultSA: false             # true = прописать imagePullSecrets в SA default
+#                                      # (см. README, caveat)
+#   registries:                        # КРЕДЫ — в imagepullsecret/secrets.yaml
+#     registry.example.com: {}         # (SOPS), не в values.yaml!
+#
+# imagepullsecret/secrets.yaml (SOPS):
+# imagePullSecret:
+#   registries:
+#     registry.example.com:
+#       username: deploy
+#       password: glpat-xxxx
+#       email: ci@example.com          # опционально
+
 # Поля AppProject (sourceRepos, destinations, orphanedResources и т.д.) через
 # values не задаются: AppProject генерирует `argocd-render` из main.yaml stage
 # (см. README, секция main.yaml).

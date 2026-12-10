@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.9
+
+### Added
+- Новая инфра-категория **`imagepullsecret/`**: pull-секреты docker-регистри (`kubernetes.io/dockerconfigjson`) в namespace'ах стейджа. Механика «средствами Argo»: чарт рендерит один Secret **без `metadata.namespace`**, argocd-render создаёт **по Application на namespace** (`<stage>-imagepullsecret-<ns>`, syncWave 1 — до apps), все смотрят на один каталог с общим SOPS `secrets.yaml` (креды без дублирования). `namespaces: ALL` (все ns из `namespaces/`) или явный список — fail-closed валидация против объявленных ns. Слой — stage (project/destination = проект stage и ns, allowlist stage-AppProject покрывает по определению). Default mode — plugin `sops` (CMP расшифровывает в кластере, креды не попадают в rendered-репо), full-render — per-ns каталоги с перешифровкой SOPS. Опция `linkToDefaultSA` прописывает секрет в SA `default` ns (opt-in, caveat про prune в README). Шаблон `templates/imagepullsecret.yaml` чарта kubernetes-resources; категория добавлена в `--init`; **CMP-скрипты не тронуты**
+
 ## v0.9.8
 
 ### Added

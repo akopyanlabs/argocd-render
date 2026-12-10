@@ -633,6 +633,195 @@ func hasArgocdRBAC(rbacValues map[string]interface{}) bool {
 	return false
 }
 
+// stageNamespaceList collects the namespaces declared in the stage
+// namespaces/ category (union of namespace.name across files), sorted. It is
+// the source of truth for the imagepullsecret namespace selector: ALL
+// expansion and explicit-entry validation both resolve against this list.
+func stageNamespaceList(stageDir string) []string {
+	nsDir := filepath.Join(stageDir, "namespaces")
+	var names []string
+	seen := make(map[string]bool)
+	for _, f := range discoverInfraFiles(nsDir) {
+		data := loadYAML(f)
+		if ns, ok := data["namespace"].(map[string]interface{}); ok {
+			if n, ok := ns["name"].(string); ok && n != "" && !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// resolveImagePullSecretTargets validates the imagepullsecret namespace
+// selector (values key imagePullSecret.namespaces) against the namespaces
+// declared in the stage. ALL expands to the full declared list; an explicit
+// list may only reference declared namespaces — fail-closed: a typo'd name
+// would silently skip a namespace and break image pulls there, surfacing
+// much later as ImagePullBackOff far away from the cause.
+func resolveImagePullSecretTargets(selector interface{}, stageDir string) ([]string, error) {
+	declared := stageNamespaceList(stageDir)
+	switch v := selector.(type) {
+	case nil:
+		return nil, fmt.Errorf("imagePullSecret.namespaces is missing — use ALL or a list of namespace names")
+	case string:
+		if !strings.EqualFold(strings.TrimSpace(v), "ALL") {
+			return nil, fmt.Errorf("imagePullSecret.namespaces: %q — use ALL or a list of namespace names", v)
+		}
+		if len(declared) == 0 {
+			return nil, fmt.Errorf("imagePullSecret.namespaces: ALL, but no namespaces are declared in namespaces/")
+		}
+		return declared, nil
+	case []interface{}:
+		if len(declared) == 0 {
+			return nil, fmt.Errorf("imagePullSecret.namespaces: explicit list, but no namespaces are declared in namespaces/")
+		}
+		if len(v) == 0 {
+			return nil, fmt.Errorf("imagePullSecret.namespaces: empty list — use ALL or list namespaces")
+		}
+		declaredSet := make(map[string]bool, len(declared))
+		for _, n := range declared {
+			declaredSet[n] = true
+		}
+		var targets []string
+		seen := make(map[string]bool)
+		for _, item := range v {
+			name, ok := item.(string)
+			if !ok || strings.TrimSpace(name) == "" {
+				return nil, fmt.Errorf("imagePullSecret.namespaces: entries must be non-empty strings")
+			}
+			name = strings.TrimSpace(name)
+			if !declaredSet[name] {
+				return nil, fmt.Errorf("imagePullSecret.namespaces: %q is not declared in namespaces/ (declared: %s)", name, strings.Join(declared, ", "))
+			}
+			if !seen[name] {
+				seen[name] = true
+				targets = append(targets, name)
+			}
+		}
+		sort.Strings(targets)
+		return targets, nil
+	default:
+		return nil, fmt.Errorf("imagePullSecret.namespaces: unsupported value — use ALL or a list of namespace names")
+	}
+}
+
+// validateImagePullSecretValues checks the merged imagePullSecret config:
+// at least one registry, every registry carries username+password.
+// Credentials normally live in the SOPS-encrypted secrets.yaml layer —
+// checking here turns a missing key into a local render error instead of a
+// broken pull secret in the cluster.
+func validateImagePullSecretValues(cfg map[string]interface{}) error {
+	registries, _ := cfg["registries"].(map[string]interface{})
+	if len(registries) == 0 {
+		return fmt.Errorf("imagePullSecret.registries is empty — put credentials into imagepullsecret/secrets.yaml (SOPS)")
+	}
+	for reg, c := range registries {
+		rc, ok := c.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("imagePullSecret.registries.%s: mapping expected", reg)
+		}
+		if u, _ := rc["username"].(string); strings.TrimSpace(u) == "" {
+			return fmt.Errorf("imagePullSecret.registries.%s.username is empty", reg)
+		}
+		if p, _ := rc["password"].(string); strings.TrimSpace(p) == "" {
+			return fmt.Errorf("imagePullSecret.registries.%s.password is empty", reg)
+		}
+	}
+	return nil
+}
+
+// loadInfraValuesDecrypted merges the category's values/secrets files into
+// one map, decrypting SOPS-encrypted ones via sops. A file that fails to
+// read/decrypt/parse is SKIPPED and its error returned — files after it still
+// load, so the caller can retry validation on the plain layer alone (default
+// mode tolerates a missing local SOPS key, since the CMP decrypts
+// in-cluster); full-render treats the error as fatal.
+func loadInfraValuesDecrypted(files []string) (map[string]interface{}, error) {
+	merged := make(map[string]interface{})
+	var firstErr error
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("read %s: %w", filepath.Base(f), err)
+			}
+			continue
+		}
+		content := string(raw)
+		if isSOPSEncrypted(f) {
+			plain, err := decryptContent(content)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("decrypt %s: %w", filepath.Base(f), err)
+				}
+				continue
+			}
+			content = plain
+		}
+		var data map[string]interface{}
+		if err := yaml.Unmarshal([]byte(content), &data); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("parse %s: %w", filepath.Base(f), err)
+			}
+			continue
+		}
+		merged = deepMerge(merged, data)
+	}
+	return merged, firstErr
+}
+
+// prepareImagePullSecret merges + validates the imagepullsecret category and
+// resolves its target namespaces (imagePullSecret.namespaces: ALL / explicit
+// list). The targets select the set of per-namespace Applications; the chart
+// itself never sees them — its Secret carries no metadata.namespace, ArgoCD
+// places it by the Application destination. present=false means the category
+// directory does not exist (or carries no values) — the caller skips it
+// silently. requireDecrypt (full-render) makes decryption failures fatal:
+// rendered Secrets need the real credentials. Default mode (requireDecrypt=
+// false) tolerates a missing local SOPS key — the CMP decrypts in-cluster —
+// and proceeds when the remaining plain values still allow full validation.
+func prepareImagePullSecret(stageDir string, requireDecrypt bool) (values map[string]interface{}, targets []string, present bool, err error) {
+	ipsDir := filepath.Join(stageDir, "imagepullsecret")
+	files := discoverInfraFiles(ipsDir)
+	if len(files) == 0 {
+		return nil, nil, false, nil
+	}
+	present = true
+
+	values, err = loadInfraValuesDecrypted(files)
+	if err != nil {
+		if requireDecrypt {
+			return values, nil, true, err
+		}
+		// Lenient path: keep the partial merge and try to finish validation
+		// without the encrypted layer (keyless CI rendering stays possible —
+		// decryption happens in-cluster at generate time).
+		if cfg, ok := values["imagePullSecret"].(map[string]interface{}); ok &&
+			validateImagePullSecretValues(cfg) == nil {
+			if t, terr := resolveImagePullSecretTargets(cfg["namespaces"], stageDir); terr == nil {
+				fmt.Fprintf(os.Stderr, "  "+yellowErr("WARNING")+" imagepullsecret: local decryption failed (%v) — validated on plain values, CMP decrypts in-cluster\n", err)
+				return values, t, true, nil
+			}
+		}
+		return values, nil, true, err
+	}
+
+	cfg, ok := values["imagePullSecret"].(map[string]interface{})
+	if !ok {
+		return values, nil, true, fmt.Errorf("no imagePullSecret key in imagepullsecret/values.yaml")
+	}
+	if err := validateImagePullSecretValues(cfg); err != nil {
+		return values, nil, true, err
+	}
+	targets, err = resolveImagePullSecretTargets(cfg["namespaces"], stageDir)
+	if err != nil {
+		return values, nil, true, err
+	}
+	return values, targets, true, nil
+}
+
 func discoverInfraFiles(dir string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1197,6 +1386,78 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 		}
 	}
 
+	// 7. ImagePullSecret (syncWave: 1). One directory Application PER
+	// namespace (like namespaces/): the chart renders a single namespace-less
+	// Secret, ArgoCD places it into the Application's destination.
+	// imagePullSecret.namespaces (ALL / explicit list, validated against
+	// namespaces/) selects the Application set. The category lives on the
+	// STAGE layer: resources land in the project namespaces, so project =
+	// stage project and destination = the namespace itself. Creds live in
+	// secrets*.yaml (SOPS): decrypted for local rendering, the rendered
+	// Secrets are re-encrypted afterwards (same as servicemesh manifests).
+	ipsValues, ipsTargets, ipsPresent, ipsErr := prepareImagePullSecret(stageDir, true)
+	if ipsErr != nil {
+		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" imagepullsecret: %v\n", ipsErr)
+	} else if ipsPresent {
+		// Chart is fixed; a chartName override in app.yaml is unsupported.
+		ipsApp := loadYAML(yamlPath(filepath.Join(stageDir, "imagepullsecret", "app")))
+		if cn, _ := ipsApp["chartName"].(string); cn != "" && cn != kubernetesResourcesChart {
+			fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" imagepullsecret: chartName %q not supported (chart is fixed: %s)\n", cn, kubernetesResourcesChart)
+		} else {
+			ipsConfig := loadInfraAppConfig(filepath.Join(stageDir, "imagepullsecret"))
+			outBase := filepath.Join(outputBase, "imagepullsecret")
+			targetSet := make(map[string]bool, len(ipsTargets))
+			for _, ns := range ipsTargets {
+				targetSet[ns] = true
+			}
+			argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
+			rendered := 0
+			for _, ns := range ipsTargets {
+				outDir := filepath.Join(outBase, ns)
+				saved := saveEncryptedFiles(outDir, []string{"secret"})
+				os.RemoveAll(outDir)
+				if _, err := helmTemplateToDir(chartDir, "imagepullsecret", ns, ipsValues, outDir); err != nil {
+					fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" render imagepullsecret %s: %v\n", ns, err)
+					continue
+				}
+				encryptSOPSSecrets(outDir, []string{"secret"}, saved)
+				rendered++
+				appName := stageName + "-imagepullsecret-" + ns
+				active["imagepullsecret-"+ns] = true
+				app, _ := renderTemplate("application.yaml", map[string]string{
+					"name":      appName,
+					"sync_wave": "1",
+					"stage":     stageName,
+					"app_name":  "imagepullsecret-" + ns,
+					"project":   stageProject,
+					"repo_url":  hubRepoURL,
+					"branch":    branch,
+					"path":      "rendered/" + stageName + "/imagepullsecret/" + ns,
+					"server":    server,
+					"namespace": ns,
+				})
+				applyClusterDestination(app, stageMeta)
+				if app != nil {
+					applyAppSettings(app, ipsConfig, nil)
+					writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
+				}
+				fmt.Printf("  "+green("Rendered")+" infra: imagepullsecret/%s\n", ns)
+			}
+			// Cleanup stale namespace dirs (no longer targeted)
+			if entries, err := os.ReadDir(outBase); err == nil {
+				for _, e := range entries {
+					if e.IsDir() && !targetSet[e.Name()] {
+						os.RemoveAll(filepath.Join(outBase, e.Name()))
+						fmt.Printf("  "+yellow("Removed")+": imagepullsecret/%s\n", e.Name())
+					}
+				}
+			}
+			if rendered > 0 {
+				fmt.Printf("  "+green("Application")+": imagepullsecret (%d namespaces)\n", rendered)
+			}
+		}
+	}
+
 	return active
 }
 
@@ -1221,6 +1482,10 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 	rootProject := getCfgString("argocd", "root-project")
 	if rootProject == "" {
 		rootProject = "default"
+	}
+	stageProject, _ := stageMeta["project"].(string)
+	if stageProject == "" {
+		stageProject = stageName
 	}
 	hubRepoURL := getCfgString("argocd", "root-repo-url")
 	if hubRepoURL == "" {
@@ -1542,6 +1807,53 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 			mode = "sops"
 		}
 		fmt.Printf("  "+green("Application")+": servicemesh/manifests (%s, %d files)\n", mode, len(smManifests))
+	}
+
+	// 7. ImagePullSecret (syncWave: 1) — one plugin sops Application PER
+	// namespace (like namespaces/): all point at the same category dir (one
+	// shared SOPS secrets.yaml), the CMP renders the fixed chart, and the
+	// namespace-less Secret lands in each Application's destination namespace
+	// (native ArgoCD placement). The category lives on the STAGE layer:
+	// resources land in the project namespaces, so project = stage project.
+	// app.yaml (chartName) is REQUIRED — the CMP argocd-render generator keys
+	// off it — and so is SOPS content in the dir: discovery matches only
+	// encrypted files, a plugin app without a discovery match never generates.
+	_, ipsTargets, ipsPresent, ipsErr := prepareImagePullSecret(stageDir, false)
+	if ipsErr != nil {
+		fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" imagepullsecret: %v\n", ipsErr)
+	} else if ipsPresent {
+		ipsDir := filepath.Join(stageDir, "imagepullsecret")
+		ipsFiles := discoverInfraFiles(ipsDir)
+		ipsApp := loadYAML(yamlPath(filepath.Join(ipsDir, "app")))
+		ipsChart, _ := ipsApp["chartName"].(string)
+		switch {
+		case ipsChart == "":
+			fmt.Println("  " + yellow("SKIP") + " imagepullsecret: no chartName in imagepullsecret/app.yaml (expected: " + kubernetesResourcesChart + ")")
+		case ipsChart != kubernetesResourcesChart:
+			fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" imagepullsecret: chartName %q not supported (chart is fixed: %s)\n", ipsChart, kubernetesResourcesChart)
+		case !hasEncryptedManifest(ipsFiles):
+			fmt.Fprintln(os.Stderr, "  "+redErr("ERROR")+" imagepullsecret: no SOPS files — credentials must live in secrets.yaml (SOPS), otherwise CMP discovery would not match the plugin")
+		default:
+			ipsConfig := loadInfraAppConfig(ipsDir)
+			for _, ns := range ipsTargets {
+				appName := stageName + "-imagepullsecret-" + ns
+				active["imagepullsecret-"+ns] = true
+				meta := map[string]interface{}{
+					"instanceName": "imagepullsecret-" + ns,
+					"namespace":    ns,
+					"project":      stageProject,
+					"stage":        stageName,
+					"hasSops":      true,
+					"syncWave":     "1",
+					"application":  ipsConfig["application"],
+				}
+				app := generateSOPSApplication(meta, stageMeta, repoURL, branch, "projects/"+stageName+"/imagepullsecret")
+				if app != nil {
+					writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
+				}
+				fmt.Printf("  "+green("Application")+": imagepullsecret/%s (sops)\n", ns)
+			}
+		}
 	}
 
 	return active

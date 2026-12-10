@@ -20,6 +20,7 @@ stage:
     - networkpolicy
     - servicemesh
     - kyvernopolicy
+    - imagepullsecret
   stageYaml:
     server: https://kubernetes.default.svc
     repoUrl: https://git.example.com/org/repo.git
