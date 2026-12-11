@@ -840,7 +840,7 @@ imagePullSecret:
 
 Валидация fail-closed на этапе рендера: явный список ns сверяется с категорией `namespaces/` (опечатка = ошибка со списком доступных ns), `ALL` при пустой категории — ошибка, отсутствие username/password у регистри — ошибка. Один Secret может нести несколько регистри (карта `auths`).
 
-Режимы: **default** — Application'ы plugin `sops` (CMP расшифровывает `secrets.yaml` в кластере на лету, креды не попадают в rendered-репозиторий; при этом валидация читает креды локально, поэтому на рендер-хосте нужен age-ключ); **full-render** — per-ns каталоги `rendered/<stage>/imagepullsecret/<ns>/`, rendered Secret'ы перешифровываются SOPS (в `.sops.yaml` репо нужно правило под `rendered/**/secret/*`).
+Режимы: **default** — Application'ы plugin `sops` (CMP расшифровывает `secrets.yaml` в кластере на лету, креды не попадают в rendered-репозиторий); **full-render** — per-ns каталоги `rendered/<stage>/imagepullsecret/<ns>/`, rendered Secret'ы перешифровываются SOPS (в `.sops.yaml` репо нужно правило под `rendered/**/secret/*`). Валидация кредов (username/password) по режимам: **full-render** — обязательна (креды идут в рендер, рендер-хосту нужен age-ключ); **default** — выполняется, только если plaintext прочитался локально (есть ключ или креды в открытом `values.yaml`); при недоступном ключе рендер **не падает** — WARNING и продолжение (chart'овые `required`-guards поймают неполные креды на генерации в кластере). Селектор `namespaces` валидируется всегда — это не секрет.
 
 **Слой** — stage (не платформенный, в отличие от rbac/networkpolicy): Secret физически живёт в ns проекта, поэтому `project` = проект stage, `destination.namespace` = сам ns — ровно как у обычных приложений, allowlist stage-AppProject покрывает их по определению.
 
