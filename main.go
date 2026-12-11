@@ -676,6 +676,27 @@ func argocdSubjectValues(values map[string]interface{}) (users, groups map[strin
 	return users, groups
 }
 
+// hasReservedRBACKey reports whether any rbac values file carries the
+// reserved top-level argocdRBAC key. The key is the split gate between the
+// category's two template paths (kube-api RBAC vs argocd-rbac-operator CRs)
+// and is managed EXCLUSIVELY by argocd-render via helm parameters. A user
+// setting argocdRBAC.enabled in their own values would flip the gate of the
+// <stage>-rbac Application (no --set protects the default there): kube-api
+// RBAC would silently vanish from the target cluster and operator CRs would
+// render on it. Prints the offending file and returns true (fail-closed).
+func hasReservedRBACKey(files []string) bool {
+	for _, f := range files {
+		if data := loadYAML(f); data != nil {
+			if _, ok := data["argocdRBAC"]; ok {
+				rel, _ := filepath.Rel(repoRoot, f)
+				fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" rbac: key \"argocdRBAC\" is reserved by argocd-render — remove it from %s, the rbac split is managed automatically\n", rel)
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // stageNamespaceList collects the namespaces declared in the stage
 // namespaces/ category (union of namespace.name across files), sorted. It is
 // the source of truth for the imagepullsecret namespace selector: ALL
@@ -1159,7 +1180,7 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 	rbacDir := filepath.Join(stageDir, "rbac")
 	rbacConfig := loadInfraAppConfig(rbacDir)
 	rbacFiles := discoverInfraFilesRecursive(rbacDir)
-	if len(rbacFiles) > 0 {
+	if len(rbacFiles) > 0 && !hasReservedRBACKey(rbacFiles) {
 		rbacValues := make(map[string]interface{})
 		for _, f := range rbacFiles {
 			data := loadYAML(f)
@@ -1646,7 +1667,7 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 	rbacDir := filepath.Join(stageDir, "rbac")
 	rbacConfig := loadInfraAppConfig(rbacDir)
 	rbacFiles := discoverInfraFilesRecursive(rbacDir)
-	if len(rbacFiles) > 0 {
+	if len(rbacFiles) > 0 && !hasReservedRBACKey(rbacFiles) {
 		appName := stageName + "-rbac"
 		active["rbac"] = true
 
