@@ -307,6 +307,10 @@ argocd-render --help
 │       ├── rbac/
 │       ├── networkpolicy/
 │       ├── kyvernopolicy/                  # Kyverno-политики (values для чарта)
+│       ├── imagepullsecret/                # pull-секреты регистри в ns проекта
+│       │   ├── app.yaml                    # chartName: kubernetes-resources
+│       │   ├── values.yaml                 # secretName, namespaces (ALL/список)
+│       │   └── secrets.yaml                # креды (SOPS)
 │       └── servicemesh/                    # Istio/mesh-ресурсы: values чарта из app.yaml chartName
 │           ├── app.yaml                    # chartName: istio-resources (+ syncPolicy-кастомизация)
 │           ├── <svc>.yaml
@@ -326,6 +330,7 @@ argocd-render --help
 │   │       ├── serviceaccount.yaml
 │   │       ├── networkpolicy.yaml
 │   │       ├── kyverno.yaml
+│   │       ├── imagepullsecret.yaml
 │   │       └── project.yaml
 │   └── my-app/                              # кастомный чарт
 │       ├── Chart.yaml
@@ -544,6 +549,7 @@ application:
 | rbac | `true` | аккумулируется из всех файлов, синхронизация должна сходиться |
 | networkpolicy | `true` | устаревшие политики должны удаляться |
 | kyvernopolicy | `true` | устаревшие политики должны удаляться |
+| imagepullsecret | `true` | ns/регистри, ушедшие из конфигурации, должны чиститься |
 | servicemesh | `true` | устаревшие mesh-ресурсы должны удаляться |
 | repo bootstrap | `false` | хардкод, не должен пруниться |
 
@@ -635,7 +641,7 @@ syncOptions:
 
 | Параметр | По умолчанию |
 |----------|-------------|
-| `prune` | `false` для namespaces, `true` для rbac/networkpolicy/kyvernopolicy |
+| `prune` | `false` для namespaces, `true` для rbac/networkpolicy/kyvernopolicy/imagepullsecret |
 | `selfHeal` | `true` |
 | `syncOptions` | `["ServerSideApply=true", "RespectIgnoreDifferences=true"]` |
 | `finalizers` | `["resources-finalizer.argocd.argoproj.io"]` |
@@ -715,7 +721,16 @@ groups:
     clusterRoles: [...]
 ```
 
-Требования и поведение: оператор установлен в кластере; root-AppProject должен разрешать rbac-Application деплой в root-namespace (CR несут явный `metadata.namespace`); ссылка на несуществующую роль — ошибка рендера (fail-closed); роль без субъектов не рендерится; оба режима (default/full-render) поддерживаются (в default-режиме stage/namespace передаются через `helm.parameters`).
+Требования и поведение: оператор установлен в кластере; root-AppProject должен разрешать деплой в root-namespace; ссылка на несуществующую роль — ошибка рендера (fail-closed); роль без субъектов не рендерится; оба режима (default/full-render) поддерживаются.
+
+**Разделение по кластерам.** CR оператора — control-plane объекты: их читает ArgoCD (и его RBAC-оператор) в кластере, где ArgoCD живёт. При наличии `argocdRoles` категория разворачивается в **два** Application:
+
+| Application | Содержимое | Destination |
+|---|---|---|
+| `<stage>-rbac` | kube-api RBAC (ClusterRole/RoleBinding/SA) | **целевой** кластер stage (`server`/`clusterName`) — там пользователи работают kubectl'ом |
+| `<stage>-argocd-rbac` | CR argocd-rbac-operator | **домашний** кластер (`https://kubernetes.default.svc`, `clusterName` не применяется), namespace = `argocd.root-namespace` |
+
+Оба syncWave 1, project = `argocd.root-project`. Для stage на домашнем кластере оба смотрят в один кластер. Пользовательский конфиг не меняется: один ключ `argocdRoles` — argocd-render сам разложит по кластерам. Ключ `argocdRBAC` в значениях категории **зарезервирован**: его присутствие в файлах `rbac/` — ошибка рендера с именем файла (гейт управляет путём шаблонов per-Application, и поднятие его руками тихо уводит CR оператора на целевой кластер / роняет kube-api RBAC). В default-режиме `<stage>-argocd-rbac` получает `helm.parameters` (`argocdRBAC.enabled=true`, `argocdStage`, `argocdNamespace`); в full-render CR оператора кладутся в `rendered/<stage>/argocd-rbac/`, kube-api — в `rendered/<stage>/rbac/`. Удаление `argocdRoles` из категории убирает `<stage>-argocd-rbac` (prune подчистит CR). Миграция со старой схемы (CR оператора ехали в целевой кластер вместе с kube-api): после перерендера `<stage>-rbac` больше не содержит CR оператора — при prune=true ArgoCD удалит их с целевого кластера сам, при prune=false — руками.
 
 ServiceAccount (объект SA создаётся автоматически из любой записи в `serviceAccounts`; `clusterRoles`/`namespaces` генерируют bindings):
 ```yaml
@@ -737,6 +752,8 @@ serviceAccounts:
           - name: edit
             kind: ClusterRole
 ```
+
+Image pull secrets — отдельная категория каталога (`imagepullsecret/` с `app.yaml`, `values.yaml` и SOPS `secrets.yaml`); полная документация — [выше](#image-pull-secrets-imagepullsecret).
 
 Kyverno-политики (`projects/<stage>/kyvernopolicy/*.yaml`, отдельное Application `<stage>-kyvernopolicy`, syncWave 3). Application получает аннотацию `argocd.argoproj.io/compare-options: ServerSideDiff=true,IncludeMutationWebhook=true` — Kyverno мутирует ресурсы через admission-webhook, и без server-side diff ArgoCD показывает вечный drift:
 ```yaml
@@ -788,6 +805,47 @@ Best practices (GitOps policy-as-code с ArgoCD + Kyverno):
 - Если сам Kyverno деплоится через argocd-render — задайте ему syncWave ниже 3 (через `app.yaml`), чтобы он установился раньше своих политик.
 - Готовый пример политики: `restrict-external-ips` (блокировка `Service.spec.externalIPs`, MITM-вектор CVE-2020-8554) — в `values.yaml` чарта. Секции values: `kyvernoClusterPolicies` (ClusterPolicy) и `kyvernoPolicies` (namespaced Policy).
 
+### Image pull secrets (imagepullsecret/)
+
+Pull-секреты docker-регистри (`projects/<stage>/imagepullsecret/`, syncWave 1 — раньше apps, приложения тянут образы сразу). Kubernetes требует, чтобы Secret жил **в том же namespace, что и Pod** — кластерного «общего» секрета нет.
+
+Механика «средствами Argo»: чарт рендерит **один Secret без `metadata.namespace`**, а argocd-render создаёт **по Application на каждый namespace** (`<stage>-imagepullsecret-<ns>`) — ArgoCD кладёт Secret в `destination.namespace` каждого. Все Application'ы смотрят на один каталог (один общий SOPS `secrets.yaml` — без дублирования кредов); список ns задаётся селектором `namespaces`, набор Application'ов им определяется.
+
+```yaml
+# projects/<stage>/imagepullsecret/app.yaml
+chartName: kubernetes-resources   # обязателен — точка входа CMP-генератора (chart фиксирован)
+namespace: argocd-system          # = argocd.root-namespace (helm release ns, на деплой не влияет)
+```
+
+```yaml
+# projects/<stage>/imagepullsecret/values.yaml (открытый)
+imagePullSecret:
+  secretName: regcred             # имя Secret (default: regcred)
+  namespaces: ALL                 # ALL = все ns из namespaces/ ИЛИ явный список:
+  # namespaces: [int-rvc, ext-rvc]
+  linkToDefaultSA: false          # true = прописать imagePullSecrets в SA default
+  registries:                     # ключи регистри; КРЕДЫ — в secrets.yaml!
+    registry.example.com: {}
+```
+
+```yaml
+# projects/<stage>/imagepullsecret/secrets.yaml — SOPS (argocd-render --encrypt projects/<stage>/imagepullsecret/)
+imagePullSecret:
+  registries:
+    registry.example.com:
+      username: deploy
+      password: glpat-xxxx
+      email: ci@example.com       # опционально
+```
+
+Валидация fail-closed на этапе рендера: явный список ns сверяется с категорией `namespaces/` (опечатка = ошибка со списком доступных ns), `ALL` при пустой категории — ошибка, отсутствие username/password у регистри — ошибка. Один Secret может нести несколько регистри (карта `auths`).
+
+Режимы: **default** — Application'ы plugin `sops` (CMP расшифровывает `secrets.yaml` в кластере на лету, креды не попадают в rendered-репозиторий; при этом валидация читает креды локально, поэтому на рендер-хосте нужен age-ключ); **full-render** — per-ns каталоги `rendered/<stage>/imagepullsecret/<ns>/`, rendered Secret'ы перешифровываются SOPS (в `.sops.yaml` репо нужно правило под `rendered/**/secret/*`).
+
+**Слой** — stage (не платформенный, в отличие от rbac/networkpolicy): Secret физически живёт в ns проекта, поэтому `project` = проект stage, `destination.namespace` = сам ns — ровно как у обычных приложений, allowlist stage-AppProject покрывает их по определению.
+
+`linkToDefaultSA: true` прописывает `imagePullSecrets` в ServiceAccount `default` ns — тогда все Pod'ы с этим SA наследуют секрет без правок чартов. **Caveat**: ArgoCD начинает управлять объектом `default` SA — при prune/delete Application `imagePullSecrets` вылетит из SA (пуллы сломаются до пересоздания Pod'ов). Opt-in; для чартов со стандартным `imagePullSecrets` в values предпочтительнее pod-level путь.
+
 ServiceMesh (`projects/<stage>/servicemesh/*.yaml`) — Istio/mesh-ресурсы (Gateway, VirtualService, ServiceEntry, DestinationRule, AuthorizationPolicy, PeerAuthentication, RequestAuthentication, Sidecar) через произвольный чарт, указанный в `servicemesh/app.yaml` (`chartName` — имя папки в `charts/`, как у приложений; стандартно — [istio-resources](https://github.com/akopyanlabs/istio-resources)). **Каждый файл — отдельный релиз** (модель чарта: один release = mesh-конфиг одного сервиса), Application `<stage>-servicemesh-<имя файла>`, syncWave 4, prune default true:
 
 ```yaml
@@ -825,7 +883,7 @@ AppProject: поля AppProject (`sourceRepos`, `destinations`, `orphanedResourc
 
 ## Infra-приложения: размещение
 
-Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) принадлежат **платформенному слою**: `project` = `argocd.root-project` (fallback `default`), `destination.namespace` = `argocd.root-namespace` (fallback `argocd-system`). Их allowlist — это allowlist root-проекта (управляется платформенно), поэтому stage-AppProject **не** получает argocd-system в destinations. Ресурсы инфры разворачиваются по своим namespaces (values/template), destination.namespace — bookkeeping. servicemesh — по namespace из values (ресурсы namespaced). namespace-категория — по имени namespace'а, как и раньше.
+Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) принадлежат **платформенному слою**: `project` = `argocd.root-project` (fallback `default`), `destination.namespace` = `argocd.root-namespace` (fallback `argocd-system`). Их allowlist — это allowlist root-проекта (управляется платформенно), поэтому stage-AppProject **не** получает argocd-system в destinations. Ресурсы инфры разворачиваются по своим namespaces (values/template), destination.namespace — bookkeeping. `<stage>-rbac` деплоится в кластер stage (`clusterName`/`server`), а компаньон `<stage>-argocd-rbac` — **всегда в домашний** (control-plane CR оператора; см. секцию ArgoCD RBAC). servicemesh — по namespace из values (ресурсы namespaced). namespace-категория и imagepullsecret — по имени namespace'а на **stage-слое** (ресурсы живут в ns проекта): project = проект stage, destination = сам namespace.
 
 ## Makefile
 
