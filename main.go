@@ -633,6 +633,49 @@ func hasArgocdRBAC(rbacValues map[string]interface{}) bool {
 	return false
 }
 
+// argocdSubjectValues reduces users/groups to their argocdRoles field only —
+// the sole input the argocd-rbac-operator templates consume. Kube-api fields
+// (clusterRoles, namespaces, ...) stay behind: they belong to the <stage>-rbac
+// Application on the TARGET cluster, while the operator CRs go to the HOME
+// cluster and must not drag kube-api objects there. Empty (no subject
+// references any role) → nil maps.
+func argocdSubjectValues(values map[string]interface{}) (users, groups map[string]interface{}) {
+	users = map[string]interface{}{}
+	groups = map[string]interface{}{}
+	for _, key := range []string{"users", "groups"} {
+		entries, ok := values[key].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for name, v := range entries {
+			m, ok := v.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			roles := m["argocdRoles"]
+			hasRoles := false
+			switch r := roles.(type) {
+			case string:
+				hasRoles = r != ""
+			case []interface{}:
+				hasRoles = len(r) > 0
+			}
+			if hasRoles {
+				entry := map[string]interface{}{"argocdRoles": roles}
+				if key == "users" {
+					users[name] = entry
+				} else {
+					groups[name] = entry
+				}
+			}
+		}
+	}
+	if len(users) == 0 && len(groups) == 0 {
+		return nil, nil
+	}
+	return users, groups
+}
+
 // stageNamespaceList collects the namespaces declared in the stage
 // namespaces/ category (union of namespace.name across files), sorted. It is
 // the source of truth for the imagepullsecret namespace selector: ALL
@@ -1103,7 +1146,16 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 		}
 	}
 
-	// 3. RBAC (syncWave: 1, aggregated)
+	// 3. RBAC (syncWave: 1, aggregated). Split by destination scope:
+	//   <stage>-rbac        — kube-api RBAC → the stage's TARGET cluster
+	//                         (users' kubectl access lives where the workloads
+	//                         live; honors clusterName);
+	//   <stage>-argocd-rbac — argocd-rbac-operator CRs → the HOME cluster
+	//                         (ArgoCD evaluates RBAC where it runs; the CRs
+	//                         must sit in the root namespace there, never on a
+	//                         remote cluster where the operator may not even
+	//                         exist). The chart gate argocdRBAC.enabled keeps
+	//                         each Application on its own template path.
 	rbacDir := filepath.Join(stageDir, "rbac")
 	rbacConfig := loadInfraAppConfig(rbacDir)
 	rbacFiles := discoverInfraFilesRecursive(rbacDir)
@@ -1114,16 +1166,9 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 			rbacValues = deepMerge(rbacValues, data)
 		}
 		if len(rbacValues) > 0 {
-			// ArgoCD RBAC operator CRs ride the same values: stage prefix
-			// isolates identical role names between stages, namespace must
-			// match where the AppProjects live (argocd.root-namespace).
-			if hasArgocdRBAC(rbacValues) {
-				argocdNS := getCfgString("argocd", "root-namespace")
-				if argocdNS == "" {
-					argocdNS = "argocd-system"
-				}
-				rbacValues["argocdStage"] = stageName
-				rbacValues["argocdNamespace"] = argocdNS
+			argocdNS := getCfgString("argocd", "root-namespace")
+			if argocdNS == "" {
+				argocdNS = "argocd-system"
 			}
 			outDir := filepath.Join(outputBase, "rbac")
 			os.RemoveAll(outDir)
@@ -1151,6 +1196,62 @@ func renderInfraFullRender(stageDir, outputBase, stageName string, stageMeta map
 					writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 				}
 				fmt.Printf("  "+green("Rendered")+" infra: rbac (%d files)\n", len(rbacFiles))
+			}
+
+			// Companion Application: argocd-rbac-operator CRs on the HOME
+			// cluster. Values are reduced to argocdRoles only — kube-api
+			// fields must not leak into the control-plane release (the chart
+			// gate disables templates/rbac.yaml there anyway).
+			if hasArgocdRBAC(rbacValues) {
+				users, groups := argocdSubjectValues(rbacValues)
+				if len(users) > 0 || len(groups) > 0 {
+					argocdValues := map[string]interface{}{
+						"argocdRBAC":      map[string]interface{}{"enabled": true},
+						"argocdStage":     stageName,
+						"argocdNamespace": argocdNS,
+						"users":           users,
+						"groups":          groups,
+					}
+					// Custom role libraries override the chart built-ins only
+					// when actually defined (nil would shadow the defaults).
+					if v, ok := rbacValues["argocdProjectRoles"]; ok && v != nil {
+						argocdValues["argocdProjectRoles"] = v
+					}
+					if v, ok := rbacValues["argocdUserRoles"]; ok && v != nil {
+						argocdValues["argocdUserRoles"] = v
+					}
+					outDir := filepath.Join(outputBase, "argocd-rbac")
+					os.RemoveAll(outDir)
+					if _, err := helmTemplateToDir(chartDir, "argocd-rbac", argocdNS, argocdValues, outDir); err != nil {
+						fmt.Fprintf(os.Stderr, "  "+redErr("ERROR")+" render argocd-rbac: %v\n", err)
+					} else {
+						appName := stageName + "-argocd-rbac"
+						active["argocd-rbac"] = true
+						app, _ := renderTemplate("application.yaml", map[string]string{
+							"name":      appName,
+							"sync_wave": "1",
+							"stage":     stageName,
+							"app_name":  "argocd-rbac",
+							"project":   rootProject,
+							"repo_url":  hubRepoURL,
+							"branch":    branch,
+							"path":      "rendered/" + stageName + "/argocd-rbac",
+							// HOME cluster by definition — the stage's
+							// clusterName/server must NOT be applied here.
+							"server":    "https://kubernetes.default.svc",
+							"namespace": argocdNS,
+						})
+						if app != nil {
+							applyAppSettings(app, rbacConfig, nil)
+							argocdAppsDir := filepath.Join(repoRoot, "rendered", "argocd", "applications")
+							writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
+						}
+						fmt.Printf("  "+green("Rendered")+" infra: argocd-rbac (%d subjects, home cluster)\n", len(users)+len(groups))
+					}
+				}
+			} else if !active["argocd-rbac"] {
+				// argocdRoles gone from the category — sweep stale output
+				os.RemoveAll(filepath.Join(outputBase, "argocd-rbac"))
 			}
 		}
 	}
@@ -1537,7 +1638,11 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 		fmt.Printf("  "+green("Application")+": namespace/%s (helm)\n", nsName)
 	}
 
-	// 3. RBAC (aggregated valueFiles)
+	// 3. RBAC (aggregated valueFiles). Split by destination scope:
+	//   <stage>-rbac        — kube-api RBAC → the stage's TARGET cluster;
+	//   <stage>-argocd-rbac — argocd-rbac-operator CRs → the HOME cluster
+	//     (same valueFiles + helm.parameters; the chart gate
+	//     argocdRBAC.enabled switches the template paths).
 	rbacDir := filepath.Join(stageDir, "rbac")
 	rbacConfig := loadInfraAppConfig(rbacDir)
 	rbacFiles := discoverInfraFilesRecursive(rbacDir)
@@ -1580,37 +1685,81 @@ func renderInfraDefaultMode(stageDir, stageName string, stageMeta map[string]int
 				}
 			}
 		}
-		// ArgoCD RBAC operator CRs ride the same values (see full-render);
-		// parameters only when the feature is actually in use.
 		if app != nil {
-			aggregated := make(map[string]interface{})
-			for _, f := range rbacFiles {
-				aggregated = deepMerge(aggregated, loadYAML(f))
-			}
-			if hasArgocdRBAC(aggregated) {
-				argocdNS := getCfgString("argocd", "root-namespace")
-				if argocdNS == "" {
-					argocdNS = "argocd-system"
-				}
-				spec, _ := app["spec"].(map[string]interface{})
-				if spec != nil {
-					source, _ := spec["source"].(map[string]interface{})
-					if source != nil {
-						helm, _ := source["helm"].(map[string]interface{})
-						if helm != nil {
-							helm["parameters"] = []interface{}{
-								map[string]interface{}{"name": "argocdStage", "value": stageName},
-								map[string]interface{}{"name": "argocdNamespace", "value": argocdNS},
-							}
-						}
-					}
-				}
-			}
 			prependChartValuesFiles(app, chartDirAbs)
 			applyAppSettings(app, rbacConfig, nil)
 			writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
 		}
 		fmt.Printf("  "+green("Application")+": rbac (helm, %d files)\n", len(rbacFiles))
+
+		// Companion Application: argocd-rbac-operator CRs on the HOME cluster.
+		// Same values files; the gate argocdRBAC.enabled (helm.parameters)
+		// switches the chart onto the operator templates, argocdStage/
+		// argocdNamespace scope the CRs. Destination is ALWAYS in-cluster —
+		// clusterName/server of the stage must not redirect control-plane
+		// CRs to a remote cluster.
+		aggregated := make(map[string]interface{})
+		for _, f := range rbacFiles {
+			aggregated = deepMerge(aggregated, loadYAML(f))
+		}
+		if hasArgocdRBAC(aggregated) {
+			users, groups := argocdSubjectValues(aggregated)
+			if len(users) > 0 || len(groups) > 0 {
+				argocdNS := getCfgString("argocd", "root-namespace")
+				if argocdNS == "" {
+					argocdNS = "argocd-system"
+				}
+				appName := stageName + "-argocd-rbac"
+				active["argocd-rbac"] = true
+				app, _ := renderTemplate("application-helm.yaml", map[string]string{
+					"name":         appName,
+					"sync_wave":    "1",
+					"stage":        stageName,
+					"app_name":     "argocd-rbac",
+					"project":      rootProject,
+					"repo_url":     hubRepoURL,
+					"branch":       branch,
+					"chart_path":   "charts/" + kubernetesResourcesChart,
+					"chart_values": chartValues,
+					"values_path":  relPaths[0],
+					"release_name": "argocd-rbac",
+					"server":       "https://kubernetes.default.svc",
+					"namespace":    argocdNS,
+				})
+				if app != nil && len(relPaths) > 1 {
+					spec, _ := app["spec"].(map[string]interface{})
+					if spec != nil {
+						source, _ := spec["source"].(map[string]interface{})
+						if source != nil {
+							helm, _ := source["helm"].(map[string]interface{})
+							if helm != nil {
+								helm["valueFiles"] = append([]string{chartValues}, relPaths...)
+							}
+						}
+					}
+				}
+				if app != nil {
+					spec, _ := app["spec"].(map[string]interface{})
+					if spec != nil {
+						source, _ := spec["source"].(map[string]interface{})
+						if source != nil {
+							helm, _ := source["helm"].(map[string]interface{})
+							if helm != nil {
+								helm["parameters"] = []interface{}{
+									map[string]interface{}{"name": "argocdRBAC.enabled", "value": "true"},
+									map[string]interface{}{"name": "argocdStage", "value": stageName},
+									map[string]interface{}{"name": "argocdNamespace", "value": argocdNS},
+								}
+							}
+						}
+					}
+					prependChartValuesFiles(app, chartDirAbs)
+					applyAppSettings(app, rbacConfig, nil)
+					writeYAML(filepath.Join(argocdAppsDir, appName+".yaml"), app)
+				}
+				fmt.Printf("  "+green("Application")+": argocd-rbac (helm, %d subjects, home cluster)\n", len(users)+len(groups))
+			}
+		}
 	}
 
 	// 4. NetworkPolicy (aggregated valueFiles)

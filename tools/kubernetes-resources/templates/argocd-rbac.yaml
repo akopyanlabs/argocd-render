@@ -8,12 +8,25 @@
 {{- if $roles }}{{ join "," $roles }}{{ end }}
 {{- end }}
 
-{{- if or .Values.argocdProjectRoles .Values.argocdUserRoles }}
+{{- /* argocd-rbac-operator path of the category: ArgoCDRole/ArgoCDProjectRole
+       + Bindings are CONTROL-PLANE objects — the home ArgoCD (and its RBAC
+       operator) reads them from the root namespace of the cluster WHERE ARGOCD
+       RUNS, never from a remote target cluster. Rendered by the
+       <stage>-argocd-rbac Application (destination: in-cluster), gated by
+       argocdRBAC.enabled; the kube-api RBAC lives in templates/rbac.yaml and
+       is rendered by the companion <stage>-rbac Application on the stage's
+       cluster. */ -}}
+{{- if and .Values.argocdRBAC.enabled (or .Values.argocdProjectRoles .Values.argocdUserRoles) }}
 {{- /* ArgoCD RBAC (argocd-rbac-operator): kube-api RBAC and ArgoCD access
        are defined in one place — a group/user entry with `argocdRoles`.
        Groups get an ArgoCDProjectRole bound to THIS stage's AppProject
        (argocdStage = AppProject name, injected by argocd-render); users get
        a global ArgoCDRole (objects carry the project scope explicitly). */ -}}
+{{- /* Role libraries, nil-safe: argocdUserRoles is optional (undefined in
+       the chart by default), argocdProjectRoles may be fully overridden.
+       `| default dict` keeps hasKey/keys/range from hitting a nil interface. */ -}}
+{{- $projectRoles := .Values.argocdProjectRoles | default dict }}
+{{- $userRoles := .Values.argocdUserRoles | default dict }}
 {{- $ns := .Values.argocdNamespace | default "argocd-system" }}
 {{- $stage := .Values.argocdStage | default "" }}
 {{- $prfx := "" }}
@@ -48,8 +61,8 @@
 {{- /* Fail-closed: a referenced role must exist in the library — a typo'd
        name would silently grant nothing. */ -}}
 {{- range $rname, $_ := $groupsByRole }}
-{{- if not (hasKey $.Values.argocdProjectRoles $rname) }}
-{{- fail (printf "groups reference undefined argocdProjectRole %q (defined: %v)" $rname (keys $.Values.argocdProjectRoles | sortAlpha | join ", ")) }}
+{{- if not (hasKey $projectRoles $rname) }}
+{{- fail (printf "groups reference undefined argocdProjectRole %q (defined: %v)" $rname (keys $projectRoles | sortAlpha | join ", ")) }}
 {{- end }}
 {{- end }}
 {{- if $groupsByRole }}
@@ -58,12 +71,12 @@
 {{- end }}
 {{- end }}
 {{- range $rname, $_ := $usersByRole }}
-{{- if not (hasKey $.Values.argocdUserRoles $rname) }}
-{{- fail (printf "users reference undefined argocdUserRole %q (defined: %v)" $rname (keys $.Values.argocdUserRoles | sortAlpha | join ", ")) }}
+{{- if not (hasKey $userRoles $rname) }}
+{{- fail (printf "users reference undefined argocdUserRole %q (defined: %v)" $rname (keys $userRoles | sortAlpha | join ", ")) }}
 {{- end }}
 {{- end }}
 
-{{- range $rname, $r := .Values.argocdProjectRoles }}
+{{- range $rname, $r := $projectRoles }}
 {{- if hasKey $groupsByRole $rname }}
 {{- $gl := index $groupsByRole $rname }}
 ---
@@ -96,7 +109,7 @@ spec:
 {{- end }}
 {{- end }}
 
-{{- range $rname, $r := .Values.argocdUserRoles }}
+{{- range $rname, $r := $userRoles }}
 {{- if hasKey $usersByRole $rname }}
 {{- $ul := index $usersByRole $rname }}
 ---

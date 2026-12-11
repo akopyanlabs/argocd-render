@@ -42,6 +42,14 @@
 #     clusterRoles:
 #       - cluster-admin
 
+# Split gate for the rbac category (templates/rbac.yaml vs
+# templates/argocd-rbac.yaml). argocd-render always renders the two paths as
+# SEPARATE Applications when argocdRoles are in use: <stage>-rbac (kube-api
+# RBAC, target cluster) and <stage>-argocd-rbac (argocd-rbac-operator CRs,
+# HOME cluster — ArgoCD evaluates RBAC where it runs). Users never set this.
+argocdRBAC:
+  enabled: false
+
 # Типовые ArgoCDProjectRole — встроены в чарт, доступны в каждом проекте
 # без локального определения; локальная секция с тем же именем переопределяет
 # встроенную (rules заменяются целиком), удалить встроенную нельзя.

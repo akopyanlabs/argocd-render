@@ -1,4 +1,9 @@
-{{- if or .Values.clusterRoles .Values.users .Values.groups .Values.serviceAccounts }}
+{{- /* Kube-api RBAC path of the category: rendered by the <stage>-rbac
+       Application targeting the stage's cluster. Gated OFF when
+       argocdRBAC.enabled=true — that flag belongs to the companion
+       <stage>-argocd-rbac Application (argocd-rbac-operator CRs, HOME
+       cluster); see templates/argocd-rbac.yaml. */ -}}
+{{- if and (not .Values.argocdRBAC.enabled) (or .Values.clusterRoles .Values.users .Values.groups .Values.serviceAccounts) }}
 {{- range $name, $cr := .Values.clusterRoles }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

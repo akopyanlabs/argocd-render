@@ -721,7 +721,16 @@ groups:
     clusterRoles: [...]
 ```
 
-Требования и поведение: оператор установлен в кластере; root-AppProject должен разрешать rbac-Application деплой в root-namespace (CR несут явный `metadata.namespace`); ссылка на несуществующую роль — ошибка рендера (fail-closed); роль без субъектов не рендерится; оба режима (default/full-render) поддерживаются (в default-режиме stage/namespace передаются через `helm.parameters`).
+Требования и поведение: оператор установлен в кластере; root-AppProject должен разрешать деплой в root-namespace; ссылка на несуществующую роль — ошибка рендера (fail-closed); роль без субъектов не рендерится; оба режима (default/full-render) поддерживаются.
+
+**Разделение по кластерам.** CR оператора — control-plane объекты: их читает ArgoCD (и его RBAC-оператор) в кластере, где ArgoCD живёт. При наличии `argocdRoles` категория разворачивается в **два** Application:
+
+| Application | Содержимое | Destination |
+|---|---|---|
+| `<stage>-rbac` | kube-api RBAC (ClusterRole/RoleBinding/SA) | **целевой** кластер stage (`server`/`clusterName`) — там пользователи работают kubectl'ом |
+| `<stage>-argocd-rbac` | CR argocd-rbac-operator | **домашний** кластер (`https://kubernetes.default.svc`, `clusterName` не применяется), namespace = `argocd.root-namespace` |
+
+Оба syncWave 1, project = `argocd.root-project`. Для stage на домашнем кластере оба смотрят в один кластер. Пользовательский конфиг не меняется: один ключ `argocdRoles` — argocd-render сам разложит по кластерам. В default-режиме `<stage>-argocd-rbac` получает `helm.parameters` (`argocdRBAC.enabled=true`, `argocdStage`, `argocdNamespace`); в full-render CR оператора кладутся в `rendered/<stage>/argocd-rbac/`, kube-api — в `rendered/<stage>/rbac/`. Удаление `argocdRoles` из категории убирает `<stage>-argocd-rbac` (prune подчистит CR). Миграция со старой схемы (CR оператора ехали в целевой кластер вместе с kube-api): после перерендера `<stage>-rbac` больше не содержит CR оператора — при prune=true ArgoCD удалит их с целевого кластера сам, при prune=false — руками.
 
 ServiceAccount (объект SA создаётся автоматически из любой записи в `serviceAccounts`; `clusterRoles`/`namespaces` генерируют bindings):
 ```yaml
@@ -874,7 +883,7 @@ AppProject: поля AppProject (`sourceRepos`, `destinations`, `orphanedResourc
 
 ## Infra-приложения: размещение
 
-Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) принадлежат **платформенному слою**: `project` = `argocd.root-project` (fallback `default`), `destination.namespace` = `argocd.root-namespace` (fallback `argocd-system`). Их allowlist — это allowlist root-проекта (управляется платформенно), поэтому stage-AppProject **не** получает argocd-system в destinations. Ресурсы инфры разворачиваются по своим namespaces (values/template), destination.namespace — bookkeeping. servicemesh — по namespace из values (ресурсы namespaced). namespace-категория и imagepullsecret — по имени namespace'а на **stage-слое** (ресурсы живут в ns проекта): project = проект stage, destination = сам namespace.
+Инфра-Application'ы (rbac, networkpolicy, kyvernopolicy) принадлежат **платформенному слою**: `project` = `argocd.root-project` (fallback `default`), `destination.namespace` = `argocd.root-namespace` (fallback `argocd-system`). Их allowlist — это allowlist root-проекта (управляется платформенно), поэтому stage-AppProject **не** получает argocd-system в destinations. Ресурсы инфры разворачиваются по своим namespaces (values/template), destination.namespace — bookkeeping. `<stage>-rbac` деплоится в кластер stage (`clusterName`/`server`), а компаньон `<stage>-argocd-rbac` — **всегда в домашний** (control-plane CR оператора; см. секцию ArgoCD RBAC). servicemesh — по namespace из values (ресурсы namespaced). namespace-категория и imagepullsecret — по имени namespace'а на **stage-слое** (ресурсы живут в ns проекта): project = проект stage, destination = сам namespace.
 
 ## Makefile
 
