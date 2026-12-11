@@ -842,10 +842,18 @@ func loadInfraValuesDecrypted(files []string) (map[string]interface{}, error) {
 // itself never sees them — its Secret carries no metadata.namespace, ArgoCD
 // places it by the Application destination. present=false means the category
 // directory does not exist (or carries no values) — the caller skips it
-// silently. requireDecrypt (full-render) makes decryption failures fatal:
-// rendered Secrets need the real credentials. Default mode (requireDecrypt=
-// false) tolerates a missing local SOPS key — the CMP decrypts in-cluster —
-// and proceeds when the remaining plain values still allow full validation.
+// silently.
+//
+// Validation split by mode:
+//   - full-render (requireDecrypt): decryption is mandatory — the chart
+//     composes .dockerconfigjson from the credentials — and so is the full
+//     credentials check (username/password per registry).
+//   - default (requireDecrypt=false): the CMP decrypts in-cluster, so a
+//     missing local age key is NOT fatal. The credentials check runs only
+//     when the plaintext layer loaded cleanly; otherwise it is skipped with
+//     a warning (chart required-guards catch incomplete credentials later,
+//     at generate time inside the cluster). The namespace selector is always
+//     validated — it is plain configuration, not a secret.
 func prepareImagePullSecret(stageDir string, requireDecrypt bool) (values map[string]interface{}, targets []string, present bool, err error) {
 	ipsDir := filepath.Join(stageDir, "imagepullsecret")
 	files := discoverInfraFiles(ipsDir)
@@ -854,31 +862,31 @@ func prepareImagePullSecret(stageDir string, requireDecrypt bool) (values map[st
 	}
 	present = true
 
-	values, err = loadInfraValuesDecrypted(files)
-	if err != nil {
-		if requireDecrypt {
+	values, decErr := loadInfraValuesDecrypted(files)
+	cfg, _ := values["imagePullSecret"].(map[string]interface{})
+
+	if requireDecrypt {
+		if decErr != nil {
+			return values, nil, true, decErr
+		}
+		if cfg == nil {
+			return values, nil, true, fmt.Errorf("no imagePullSecret key in imagepullsecret/values.yaml")
+		}
+		if err := validateImagePullSecretValues(cfg); err != nil {
 			return values, nil, true, err
 		}
-		// Lenient path: keep the partial merge and try to finish validation
-		// without the encrypted layer (keyless CI rendering stays possible —
-		// decryption happens in-cluster at generate time).
-		if cfg, ok := values["imagePullSecret"].(map[string]interface{}); ok &&
-			validateImagePullSecretValues(cfg) == nil {
-			if t, terr := resolveImagePullSecretTargets(cfg["namespaces"], stageDir); terr == nil {
-				fmt.Fprintf(os.Stderr, "  "+yellowErr("WARNING")+" imagepullsecret: local decryption failed (%v) — validated on plain values, CMP decrypts in-cluster\n", err)
-				return values, t, true, nil
-			}
+	} else if decErr != nil {
+		fmt.Fprintf(os.Stderr, "  "+yellowErr("WARNING")+" imagepullsecret: local decryption failed (%v) — credentials not validated locally, CMP decrypts in-cluster\n", decErr)
+		if cfg == nil {
+			return values, nil, true, decErr
 		}
+	} else if cfg == nil {
+		return values, nil, true, fmt.Errorf("no imagePullSecret key in imagepullsecret/values.yaml")
+	} else if err := validateImagePullSecretValues(cfg); err != nil {
+		// Plaintext loaded cleanly — keep the early fail-closed check.
 		return values, nil, true, err
 	}
 
-	cfg, ok := values["imagePullSecret"].(map[string]interface{})
-	if !ok {
-		return values, nil, true, fmt.Errorf("no imagePullSecret key in imagepullsecret/values.yaml")
-	}
-	if err := validateImagePullSecretValues(cfg); err != nil {
-		return values, nil, true, err
-	}
 	targets, err = resolveImagePullSecretTargets(cfg["namespaces"], stageDir)
 	if err != nil {
 		return values, nil, true, err
